@@ -1,0 +1,10 @@
+google-genai==2.11.0
+firebase-admin==6.2.0
+google-cloud-firestore==2.14.0
+python-telegram-bot==22.8
+fastapi==0.139.0
+uvicorn==0.24.0
+python-dotenv==1.0.0
+pydantic==2.13.4
+pydantic-settings==2.1.0
+httpx==0.28.1
