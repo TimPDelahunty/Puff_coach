@@ -29,6 +29,7 @@ from automation_service import (
     run_send_today_automation,
     run_send_week_summary_automation,
 )
+from firestore_serializer import serialize_firestore_response
 from automation_auth import validate_automation_request
 from telegram_bot import send_message
 from config import (
@@ -387,13 +388,13 @@ async def automation_generate_week(request: Request) -> Dict[str, Any]:
         result = run_generate_week_automation(user_id="tim")
         success = True
         week_id = str(result.get("week_id") or "n/a")
-        return result
+        return serialize_firestore_response(result)
     except Exception as e:
         logger.error("Automation generate-week failed: %s: %s", type(e).__name__, e)
-        return {
+        return serialize_firestore_response({
             "status": "failed",
             "error": str(e),
-        }
+        })
     finally:
         duration_ms = int((datetime.now(timezone.utc) - started_at).total_seconds() * 1000)
         logger.info(
@@ -431,13 +432,13 @@ async def automation_send_today(request: Request) -> Dict[str, Any]:
         result = run_send_today_automation(user_id="tim")
         success = True
         week_id = str(result.get("week_id") or "n/a")
-        return result
+        return serialize_firestore_response(result)
     except Exception as e:
         logger.error("Automation send-today failed: %s: %s", type(e).__name__, e)
-        return {
+        return serialize_firestore_response({
             "status": "failed",
             "error": str(e),
-        }
+        })
     finally:
         duration_ms = int((datetime.now(timezone.utc) - started_at).total_seconds() * 1000)
         logger.info(
@@ -473,13 +474,13 @@ async def automation_send_week_summary(request: Request) -> Dict[str, Any]:
         result = run_send_week_summary_automation(user_id="tim")
         success = True
         week_id = str(result.get("week_id") or "n/a")
-        return result
+        return serialize_firestore_response(result)
     except Exception as e:
         logger.error("Automation send-week-summary failed: %s: %s", type(e).__name__, e)
-        return {
+        return serialize_firestore_response({
             "status": "failed",
             "error": str(e),
-        }
+        })
     finally:
         duration_ms = int((datetime.now(timezone.utc) - started_at).total_seconds() * 1000)
         logger.info(

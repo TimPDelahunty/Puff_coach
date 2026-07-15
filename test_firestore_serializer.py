@@ -8,15 +8,20 @@ Tests:
 - Response contract preservation (automation endpoint payloads)
 """
 
+import asyncio
 import json
 import logging
 from datetime import datetime, timezone
 from typing import Any, Dict, List
+from unittest.mock import patch
+
+from starlette.requests import Request
 
 # Configure logging
 logging.basicConfig(level=logging.INFO, format="%(levelname)s: %(message)s")
 logger = logging.getLogger(__name__)
 
+import main
 from firestore_serializer import serialize_firestore_response
 
 
@@ -68,6 +73,47 @@ def test_serialize_firestore_datetime_with_nanoseconds():
     assert '2026-07-15T00:49:59.312000Z' in json_payload, "Firestore timestamp not serialized in JSON payload"
 
     logger.info(f"✓ Firestore-style timestamp serialized: {result}")
+
+
+def test_automation_generate_week_route_serializes_firestore_timestamp_payload():
+    """Test automation route applies serializer to Firestore-style timestamps."""
+    logger.info("Testing automation generate-week route serialization boundary...")
+
+    firestore_dt = FakeFirestoreDatetimeWithNanoseconds(
+        2026,
+        7,
+        15,
+        0,
+        49,
+        59,
+        312000,
+        tzinfo=timezone.utc,
+    )
+    scope = {
+        "type": "http",
+        "method": "POST",
+        "path": "/automation/generate-week",
+        "headers": [],
+    }
+    request = Request(scope)
+
+    with patch.object(main, "validate_automation_request", return_value=True), patch.object(
+        main,
+        "run_generate_week_automation",
+        return_value={
+            "status": "success",
+            "week_id": "2026-07-14",
+            "generated_at": firestore_dt,
+        },
+    ):
+        result = asyncio.run(main.automation_generate_week(request))
+
+    assert isinstance(result, dict), f"Expected dict, got {type(result)}"
+    assert result["generated_at"] == "2026-07-15T00:49:59.312000Z"
+    json_payload = json.dumps(result)
+    assert '2026-07-15T00:49:59.312000Z' in json_payload
+
+    logger.info("✓ automation generate-week route serializes Firestore-style timestamps")
 
 
 def test_serialize_nested_dict():
@@ -243,6 +289,7 @@ def run_all_tests():
     tests = [
         test_serialize_datetime,
         test_serialize_firestore_datetime_with_nanoseconds,
+        test_automation_generate_week_route_serializes_firestore_timestamp_payload,
         test_serialize_nested_dict,
         test_serialize_list_with_dicts,
         test_json_serializable,
