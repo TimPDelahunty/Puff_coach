@@ -162,6 +162,23 @@ Here you can:
 - **Automation endpoints authentication**: `/automation/*` requires `AUTOMATION_SECRET` and header `X-Automation-Key`
 - **Logging**: All operations are logged to console with timestamps and status indicators
 
+### Firestore JSON Serialization
+
+Automation API responses are automatically serialized to handle Firestore objects:
+
+- **DatetimeWithNanoseconds**: Converted to ISO 8601 strings (e.g., `"2026-07-15T00:49:59.312000Z"`)
+- **datetime objects**: Converted to ISO 8601 format
+- **Nested structures**: Recursively serialized (dicts, lists, tuples)
+- **Firestore DocumentSnapshot**: Extracted to dict and serialized
+- **Firestore DocumentReference**: Converted to path string
+
+This ensures JSON responses from automation endpoints (`/automation/generate-week`, `/automation/send-today`, `/automation/send-week-summary`) never fail with `TypeError: Object of type DatetimeWithNanoseconds is not JSON serializable`.
+
+To validate serialization in development:
+```bash
+python test_firestore_serializer.py
+```
+
 ### Running Locally
 
 ```bash
