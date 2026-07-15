@@ -26,7 +26,7 @@ from firestore_serializer import serialize_firestore_response
 
 logger = logging.getLogger(__name__)
 
-PROMPT_VERSION = "weekly-memory-v1"
+PROMPT_VERSION = "weekly-memory-v3"
 DEFAULT_MEAL_SLOTS = [
     "breakfast",
     "morning_tea",
@@ -43,6 +43,39 @@ class WeeklyGenerationValidationError(ValueError):
 
 def _normalize_slot(name: str) -> str:
     return str(name).strip().lower().replace(" ", "_").replace("-", "_")
+
+
+MACRO_KEYS = ("calories", "protein_g", "carbohydrates_g", "fat_g")
+
+
+def _compute_daily_totals(day: Dict[str, Any]) -> Dict[str, float]:
+    """Sum meal-level macros for a single day. Python is the source of truth."""
+    totals: Dict[str, float] = {k: 0.0 for k in MACRO_KEYS}
+    meals = day.get("meals", {})
+    if not isinstance(meals, dict):
+        return totals
+    for meal in meals.values():
+        if not isinstance(meal, dict):
+            continue
+        for key in MACRO_KEYS:
+            value = _coerce_number(meal.get(key))
+            if value is not None:
+                totals[key] += value
+    return totals
+
+
+def _compute_weekly_totals(days: List[Dict[str, Any]]) -> Dict[str, float]:
+    """Sum Python-calculated daily totals across all days."""
+    totals: Dict[str, float] = {k: 0.0 for k in MACRO_KEYS}
+    for day in days:
+        daily = day.get("daily_totals", {})
+        if not isinstance(daily, dict):
+            continue
+        for key in MACRO_KEYS:
+            value = _coerce_number(daily.get(key))
+            if value is not None:
+                totals[key] += value
+    return totals
 
 
 def _coerce_number(value: Any) -> float | None:
@@ -211,25 +244,54 @@ def _build_user_prompt(context: Dict[str, Any]) -> str:
     context_json = json.dumps(serialize_firestore_response(context), ensure_ascii=False, indent=2)
 
     return (
-        "Generate a weekly sprint nutrition meal plan using this athlete memory context.\n\n"
+        "You are an elite sprint nutrition coach. Generate a 7-day sprint nutrition meal plan "
+        "using the athlete memory context below.\n\n"
         "ATHLETE MEMORY CONTEXT (JSON):\n"
         f"{context_json}\n\n"
-        "MANDATORY COACHING RULES:\n"
-        "1) Avoid repeating meal names from previous_meals_eaten where practical.\n"
-        "2) Prioritize favourite_meals whenever they fit targets.\n"
-        "3) Strictly avoid disliked_meals and excluded foods/allergies.\n"
-        "4) Rotate protein sources across the week (e.g., chicken, fish, beef, eggs, dairy/whey).\n"
-        "5) Rotate carbohydrate sources across the week (e.g., oats, rice, fruit, potatoes where suitable).\n"
-        "6) Maintain sprint nutrition targets for each day according to training demands.\n"
-        "7) Return ONLY valid JSON, no markdown, no prose.\n\n"
+        "SPRINT NUTRITION PRINCIPLES:\n"
+        "Apply these principles to every day's plan:\n"
+        "- Carbohydrate periodisation: increase carbs on high-intensity sprint/speed days, "
+        "reduce on rest/recovery days. Carbs fuel sprint performance — do not restrict them "
+        "on training days.\n"
+        "- Pre-training nutrition: include a carbohydrate-rich meal or snack 1-2 hours before "
+        "the session. Use pre_training_snack slot for this.\n"
+        "- Post-training recovery: prioritise fast-digesting protein (whey shake, Greek yogurt) "
+        "and moderate carbs immediately after training. Use post_training_recovery_shake slot.\n"
+        "- Protein distribution: spread protein evenly across all 6 meals. Aim for "
+        "25-40g per meal rather than front- or back-loading.\n"
+        "- Breakfast: always include protein and complex carbs to prime muscle protein synthesis "
+        "after overnight fast.\n"
+        "- Food variety: rotate protein sources across the week (chicken, fish, beef, eggs, "
+        "dairy, legumes). Rotate carb sources (oats, rice, potato, fruit, quinoa).\n"
+        "- Anti-inflammatory recovery foods: include omega-3 sources (salmon, sardines, "
+        "walnuts, flaxseed) at least twice per week.\n\n"
+        "MEMORY RULES (strictly enforce):\n"
+        "1) Do not repeat meal names from previous_meals_eaten unless no practical alternative exists.\n"
+        "2) Prioritise favourite_meals whenever they fit the day's targets and training demand.\n"
+        "3) Never include disliked_meals or any foods listed in allergies/exclusions/preferences.\n"
+        "4) Use recently_used_ingredients sparingly — introduce variety.\n\n"
+        "ARITHMETIC NOTE:\n"
+        "Do NOT calculate daily_totals or weekly_totals — the application computes all totals "
+        "from meal-level macros automatically. Omit those fields entirely. "
+        "Focus on realistic, well-portioned meals. Small rounding differences in meal macros "
+        "are acceptable.\n\n"
+        "OUTPUT RULES:\n"
+        "- Return ONLY valid JSON with no markdown, no prose, no code fences.\n"
+        "- Do not include daily_totals or weekly_totals anywhere in the response.\n"
+        "- Every meal must include: meal_name, ingredients (list), calories, protein_g, "
+        "carbohydrates_g, fat_g.\n\n"
         "REQUIRED JSON SHAPE:\n"
         "{\n"
-        "  \"weekly_overview\": { ... },\n"
+        "  \"weekly_overview\": {\n"
+        "    \"training_focus\": \"...\",\n"
+        "    \"nutrition_focus\": \"...\",\n"
+        "    \"recovery_priorities\": \"...\"\n"
+        "  },\n"
         "  \"days\": [\n"
         "    {\n"
         "      \"date\": \"YYYY-MM-DD\",\n"
         "      \"day_name\": \"Monday\",\n"
-        "      \"training_type\": \"...\",\n"
+        "      \"training_type\": \"Sprint session | Strength | Recovery | Rest\",\n"
         "      \"daily_targets\": {\n"
         "        \"calories\": number,\n"
         "        \"protein_g\": number,\n"
@@ -237,23 +299,23 @@ def _build_user_prompt(context: Dict[str, Any]) -> str:
         "        \"fat_g\": number\n"
         "      },\n"
         "      \"meals\": {\n"
-        "        \"breakfast\": {\"meal_name\": \"...\", \"ingredients\": [...], \"calories\": number, \"protein_g\": number, \"carbohydrates_g\": number, \"fat_g\": number},\n"
-        "        \"morning_tea\": {...},\n"
-        "        \"lunch\": {...},\n"
-        "        \"pre_training_snack\": {...},\n"
-        "        \"post_training_recovery_shake\": {...},\n"
-        "        \"dinner\": {...}\n"
+        "        \"breakfast\": {\n"
+        "          \"meal_name\": \"...\",\n"
+        "          \"ingredients\": [{\"name\": \"...\", \"quantity_g_ml\": number}],\n"
+        "          \"calories\": number,\n"
+        "          \"protein_g\": number,\n"
+        "          \"carbohydrates_g\": number,\n"
+        "          \"fat_g\": number\n"
+        "        },\n"
+        "        \"morning_tea\": { ... },\n"
+        "        \"lunch\": { ... },\n"
+        "        \"pre_training_snack\": { ... },\n"
+        "        \"post_training_recovery_shake\": { ... },\n"
+        "        \"dinner\": { ... }\n"
         "      },\n"
-        "      \"daily_totals\": {\n"
-        "        \"calories\": number,\n"
-        "        \"protein_g\": number,\n"
-        "        \"carbohydrates_g\": number,\n"
-        "        \"fat_g\": number\n"
-        "      },\n"
-        "      \"fueling_strategy\": \"...\"\n"
+        "      \"fueling_strategy\": \"One sentence describing the day's fueling approach.\"\n"
         "    }\n"
         "  ],\n"
-        "  \"weekly_totals\": { ... },\n"
         "  \"shopping_list\": {\n"
         "    \"protein\": [...],\n"
         "    \"carbohydrates\": [...],\n"
@@ -303,6 +365,10 @@ def _call_gemini_with_context(context: Dict[str, Any]) -> Tuple[Dict[str, Any], 
 
 
 def _validate_generated_plan(plan: Dict[str, Any], required_slots: List[str]) -> Dict[str, Any]:
+    """
+    Validate plan structure and meal-level macros.
+    Python computes and overwrites daily_totals — Gemini arithmetic is not trusted.
+    """
     errors: List[str] = []
 
     days = plan.get("days")
@@ -332,32 +398,17 @@ def _validate_generated_plan(plan: Dict[str, Any], required_slots: List[str]) ->
             if _normalize_slot(slot) not in present_slots:
                 errors.append(f"{prefix}.meals missing slot: {slot}")
 
-        calc = {"calories": 0.0, "protein_g": 0.0, "carbohydrates_g": 0.0, "fat_g": 0.0}
         for meal_key, meal in meals.items():
             if not isinstance(meal, dict):
                 errors.append(f"{prefix}.meals.{meal_key} must be an object")
                 continue
-
-            for macro_key in calc.keys():
-                value = _coerce_number(meal.get(macro_key))
-                if value is None:
+            for macro_key in MACRO_KEYS:
+                if _coerce_number(meal.get(macro_key)) is None:
                     errors.append(f"{prefix}.meals.{meal_key}.{macro_key} missing or non-numeric")
-                    continue
-                calc[macro_key] += value
 
-        totals = day.get("daily_totals") or day.get("daily_targets") or {}
-        if not isinstance(totals, dict):
-            totals = {}
-
-        for macro_key, computed in calc.items():
-            declared = _coerce_number(totals.get(macro_key))
-            if declared is None:
-                errors.append(f"{prefix}.{macro_key} not declared in daily_totals/daily_targets")
-                continue
-            if abs(declared - computed) > 5.0:
-                errors.append(
-                    f"{prefix}.{macro_key} mismatch: declared={declared:.1f}, computed={computed:.1f}"
-                )
+        # Python is the source of truth: compute and overwrite daily_totals regardless
+        # of whether Gemini provided them or what values it used.
+        day["daily_totals"] = _compute_daily_totals(day)
 
     shopping = plan.get("shopping_list")
     if not isinstance(shopping, dict) or not shopping:
@@ -430,6 +481,10 @@ def generate_weekly_plan_with_memory(user_id: str = DEFAULT_USER_ID) -> Dict[str
 
         plan, token_usage, model_name = _call_gemini_with_context(context)
         validation_summary = _validate_generated_plan(plan, required_slots)
+
+        # Overwrite with Python-computed weekly totals. Gemini arithmetic is not trusted.
+        plan["weekly_totals"] = _compute_weekly_totals(plan.get("days", []))
+
         success = True
 
         weekly_doc = {

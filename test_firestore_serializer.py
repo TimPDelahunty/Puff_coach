@@ -15,13 +15,10 @@ from datetime import datetime, timezone
 from typing import Any, Dict, List
 from unittest.mock import patch
 
-from starlette.requests import Request
-
 # Configure logging
 logging.basicConfig(level=logging.INFO, format="%(levelname)s: %(message)s")
 logger = logging.getLogger(__name__)
 
-import main
 from firestore_serializer import serialize_firestore_response
 
 
@@ -78,6 +75,9 @@ def test_serialize_firestore_datetime_with_nanoseconds():
 def test_automation_generate_week_route_serializes_firestore_timestamp_payload():
     """Test automation route applies serializer to Firestore-style timestamps."""
     logger.info("Testing automation generate-week route serialization boundary...")
+
+    import main
+    from starlette.requests import Request
 
     firestore_dt = FakeFirestoreDatetimeWithNanoseconds(
         2026,
@@ -329,6 +329,132 @@ def test_build_user_prompt_with_firestore_timestamps():
     logger.info("✓ _build_user_prompt() handles DatetimeWithNanoseconds without error")
 
 
+def _make_day(date_str: str, cal: float, pro: float, carb: float, fat: float) -> dict:
+    """Build a valid day dict with a single meal containing the given macros."""
+    meal = {
+        "meal_name": "Test Meal",
+        "ingredients": [],
+        "calories": cal,
+        "protein_g": pro,
+        "carbohydrates_g": carb,
+        "fat_g": fat,
+    }
+    return {
+        "date": date_str,
+        "day_name": "Monday",
+        "training_type": "Sprint",
+        "daily_targets": {"calories": cal, "protein_g": pro, "carbohydrates_g": carb, "fat_g": fat},
+        "meals": {"breakfast": meal},
+        "fueling_strategy": "Fuel well.",
+    }
+
+
+def _make_7_day_plan(per_day_cal=500.0, per_day_pro=40.0, per_day_carb=60.0, per_day_fat=20.0) -> dict:
+    dates = [f"2026-07-{14 + i:02d}" for i in range(7)]
+    return {
+        "weekly_overview": {},
+        "days": [_make_day(d, per_day_cal, per_day_pro, per_day_carb, per_day_fat) for d in dates],
+        "shopping_list": {"protein": ["chicken"]},
+    }
+
+
+def test_python_computes_daily_totals_overriding_gemini_value():
+    """
+    Test 1: Gemini provides daily_totals calories=3392, meals sum to 3400.
+    After validation, day['daily_totals']['calories'] must be 3400.0 (Python wins).
+    """
+    logger.info("Test 1: Python daily_totals overrides Gemini value...")
+
+    from weekly_generation_service import _validate_generated_plan
+
+    # Build a 7-day plan; day 0 has meals summing to 3400 but Gemini said 3392.
+    plan = _make_7_day_plan(per_day_cal=3400.0, per_day_pro=180.0, per_day_carb=400.0, per_day_fat=90.0)
+    # Simulate Gemini returning a wrong daily_totals
+    plan["days"][0]["daily_totals"] = {"calories": 3392, "protein_g": 175, "carbohydrates_g": 398, "fat_g": 88}
+
+    _validate_generated_plan(plan, ["breakfast"])
+
+    computed = plan["days"][0]["daily_totals"]
+    assert computed["calories"] == 3400.0, f"Expected 3400.0, got {computed['calories']}"
+    assert computed["protein_g"] == 180.0
+    assert computed["carbohydrates_g"] == 400.0
+    assert computed["fat_g"] == 90.0
+
+    logger.info("✓ Python daily_totals=3400 correctly overrides Gemini's 3392")
+
+
+def test_python_computes_weekly_totals():
+    """
+    Test 2: Weekly totals must equal the Python sum of 7 days.
+    Seven days × 500 kcal = 3500 total.
+    """
+    logger.info("Test 2: Python weekly totals equal sum of 7 days...")
+
+    from weekly_generation_service import _validate_generated_plan, _compute_weekly_totals
+
+    plan = _make_7_day_plan(per_day_cal=500.0, per_day_pro=40.0, per_day_carb=60.0, per_day_fat=20.0)
+    _validate_generated_plan(plan, ["breakfast"])  # populates day["daily_totals"]
+    weekly = _compute_weekly_totals(plan["days"])
+
+    assert weekly["calories"] == 3500.0, f"Expected 3500.0, got {weekly['calories']}"
+    assert weekly["protein_g"] == 280.0, f"Expected 280.0, got {weekly['protein_g']}"
+    assert weekly["carbohydrates_g"] == 420.0
+    assert weekly["fat_g"] == 140.0
+
+    logger.info("✓ weekly_totals correctly computed as Python sum of 7 days")
+
+
+def test_missing_meal_macro_fails_validation():
+    """
+    Test 3: A meal missing protein_g causes a validation error.
+    """
+    logger.info("Test 3: Missing meal macro causes validation failure...")
+
+    from weekly_generation_service import _validate_generated_plan, WeeklyGenerationValidationError
+
+    plan = _make_7_day_plan()
+    # Remove protein_g from one meal
+    del plan["days"][2]["meals"]["breakfast"]["protein_g"]
+
+    try:
+        _validate_generated_plan(plan, ["breakfast"])
+        raise AssertionError("Should have FAILED but validation passed")
+    except WeeklyGenerationValidationError as e:
+        assert "protein_g missing or non-numeric" in str(e), f"Unexpected error: {e}"
+
+    logger.info("✓ Missing protein_g correctly raises WeeklyGenerationValidationError")
+
+
+def test_prompt_does_not_request_daily_or_weekly_totals():
+    """
+    Test 4: _build_user_prompt() must not ask Gemini for daily_totals or weekly_totals.
+    """
+    logger.info("Test 4: Prompt no longer requests daily_totals or weekly_totals...")
+
+    from weekly_generation_service import _build_user_prompt
+
+    context = {
+        "user_id": "tim",
+        "athlete_profile": {},
+        "nutrition_targets": {},
+        "preferences": {},
+        "training_week": {},
+        "previous_meals_eaten": [],
+        "favourite_meals": [],
+        "disliked_meals": [],
+        "recently_used_ingredients": [],
+    }
+
+    prompt = _build_user_prompt(context)
+
+    assert "daily_totals" not in prompt, "Prompt must not request daily_totals from Gemini"
+    assert "weekly_totals" not in prompt, "Prompt must not request weekly_totals from Gemini"
+    assert "do not calculate" in prompt.lower() or "omit" in prompt.lower(), \
+        "Prompt must tell Gemini not to calculate totals"
+
+    logger.info("✓ Prompt correctly omits daily_totals and weekly_totals requirements")
+
+
 def run_all_tests():
     """Run all validation tests."""
     logger.info("=" * 60)
@@ -339,6 +465,10 @@ def run_all_tests():
         test_serialize_datetime,
         test_serialize_firestore_datetime_with_nanoseconds,
         test_build_user_prompt_with_firestore_timestamps,
+        test_python_computes_daily_totals_overriding_gemini_value,
+        test_python_computes_weekly_totals,
+        test_missing_meal_macro_fails_validation,
+        test_prompt_does_not_request_daily_or_weekly_totals,
         test_automation_generate_week_route_serializes_firestore_timestamp_payload,
         test_serialize_nested_dict,
         test_serialize_list_with_dicts,
