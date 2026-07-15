@@ -280,6 +280,55 @@ def test_tuple_conversion():
     logger.info(f"✓ tuples converted to lists")
 
 
+def test_build_user_prompt_with_firestore_timestamps():
+    """
+    Prove that _build_user_prompt() does not raise when the context dict
+    contains Firestore-style DatetimeWithNanoseconds objects.
+
+    This is the exact failure that was happening on Cloud Run:
+      TypeError: Object of type DatetimeWithNanoseconds is not JSON serializable
+    """
+    logger.info("Testing _build_user_prompt() with Firestore-style timestamps in context...")
+
+    from weekly_generation_service import _build_user_prompt
+
+    firestore_dt = FakeFirestoreDatetimeWithNanoseconds(
+        2026, 7, 15, 0, 49, 59, 312000, tzinfo=timezone.utc
+    )
+
+    # Simulate a context dict as built by _build_generation_context() when
+    # Firestore documents contain timestamp fields.
+    context_with_timestamps = {
+        "user_id": "tim",
+        "athlete_profile": {
+            "name": "Tim",
+            "created_at": firestore_dt,   # raw Firestore timestamp
+            "updated_at": firestore_dt,
+        },
+        "nutrition_targets": {
+            "calories": 2800,
+            "last_updated": firestore_dt,  # raw Firestore timestamp
+        },
+        "preferences": {},
+        "training_week": {},
+        "previous_meals_eaten": [],
+        "favourite_meals": [],
+        "disliked_meals": [],
+        "recently_used_ingredients": [],
+    }
+
+    # Must not raise TypeError
+    prompt = _build_user_prompt(context_with_timestamps)
+
+    assert isinstance(prompt, str), f"Expected str, got {type(prompt)}"
+    assert "ATHLETE MEMORY CONTEXT" in prompt
+    # The timestamp should appear as an ISO string, not crash
+    assert "2026-07-15T00:49:59.312000Z" in prompt, \
+        "Firestore timestamp was not serialized to ISO string in prompt"
+
+    logger.info("✓ _build_user_prompt() handles DatetimeWithNanoseconds without error")
+
+
 def run_all_tests():
     """Run all validation tests."""
     logger.info("=" * 60)
@@ -289,6 +338,7 @@ def run_all_tests():
     tests = [
         test_serialize_datetime,
         test_serialize_firestore_datetime_with_nanoseconds,
+        test_build_user_prompt_with_firestore_timestamps,
         test_automation_generate_week_route_serializes_firestore_timestamp_payload,
         test_serialize_nested_dict,
         test_serialize_list_with_dicts,

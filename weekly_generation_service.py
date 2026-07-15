@@ -21,6 +21,7 @@ from google.genai import types
 
 from gemini import GEMINI_MODEL, _initialize_client, _load_system_prompt
 from firestore import DEFAULT_USER_ID, USERS_COLLECTION, init_firestore
+from firestore_serializer import serialize_firestore_response
 
 
 logger = logging.getLogger(__name__)
@@ -207,7 +208,7 @@ def _build_generation_context(
 
 
 def _build_user_prompt(context: Dict[str, Any]) -> str:
-    context_json = json.dumps(context, ensure_ascii=False, indent=2)
+    context_json = json.dumps(serialize_firestore_response(context), ensure_ascii=False, indent=2)
 
     return (
         "Generate a weekly sprint nutrition meal plan using this athlete memory context.\n\n"
