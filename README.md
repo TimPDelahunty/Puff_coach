@@ -282,10 +282,11 @@ gcloud scheduler jobs create http mealplanner-generate-week \
    --headers "X-Automation-Key=<your-automation-secret>" \
    --oidc-service-account-email "$SCHEDULER_SA"
 
-# Daily send (example: 06:00 daily)
+# Daily send (required: 06:30 Australia/Melbourne)
 gcloud scheduler jobs create http mealplanner-send-today \
    --location "$REGION" \
-   --schedule "0 6 * * *" \
+   --schedule "30 6 * * *" \
+   --time-zone "Australia/Melbourne" \
    --uri "$SERVICE_URL/automation/send-today" \
    --http-method POST \
    --headers "X-Automation-Key=<your-automation-secret>" \
@@ -295,11 +296,35 @@ gcloud scheduler jobs create http mealplanner-send-today \
 gcloud scheduler jobs create http mealplanner-send-week-summary \
    --location "$REGION" \
    --schedule "0 7 * * 1" \
+   --time-zone "Australia/Melbourne" \
    --uri "$SERVICE_URL/automation/send-week-summary" \
    --http-method POST \
    --headers "X-Automation-Key=<your-automation-secret>" \
    --oidc-service-account-email "$SCHEDULER_SA"
+
+# Weekly generation (example: Sunday 18:00 Australia/Melbourne)
+gcloud scheduler jobs create http mealplanner-generate-week \
+   --location "$REGION" \
+   --schedule "0 18 * * 0" \
+   --time-zone "Australia/Melbourne" \
+   --uri "$SERVICE_URL/automation/generate-week" \
+   --http-method POST \
+   --headers "X-Automation-Key=<your-automation-secret>" \
+   --oidc-service-account-email "$SCHEDULER_SA"
 ```
+
+### Telegram coaching interactions
+
+The API now supports interaction endpoints for Telegram-driven coaching actions
+without regenerating entire weeks:
+
+- `POST /telegram/replace-meal`
+- `POST /telegram/suggest-recipe`
+- `POST /telegram/feedback`
+- `POST /telegram/webhook`
+
+These actions reuse existing FastAPI + Firestore + Telegram services and apply
+feedback to future meal slots only.
 
 ### Test automation endpoints manually
 

@@ -1,7 +1,7 @@
 """
-Weekly meal plan automation engine with persistent athlete memory.
+Weekly triathlon training plan automation engine with persistent athlete memory.
 
-This service is intentionally separate from API endpoints.
+This service remains separate from API endpoints.
 It loads user memory from Firestore, builds Gemini context,
 validates the generated plan, and saves both plan + generation metadata.
 """
@@ -11,29 +11,52 @@ from __future__ import annotations
 import json
 import logging
 import uuid
-from collections import Counter
 from datetime import date, datetime, timedelta
+from pathlib import Path
 from typing import Any, Dict, List, Tuple
 
 from firebase_admin import firestore as admin_firestore
 from google.cloud.exceptions import GoogleCloudError
 from google.genai import types
 
-from gemini import GEMINI_MODEL, _initialize_client, _load_system_prompt
+from gemini import GEMINI_MODEL, _initialize_client
 from firestore import DEFAULT_USER_ID, USERS_COLLECTION, init_firestore
 from firestore_serializer import serialize_firestore_response
 
 
 logger = logging.getLogger(__name__)
 
-PROMPT_VERSION = "weekly-memory-v3"
-DEFAULT_MEAL_SLOTS = [
-    "breakfast",
-    "morning_tea",
-    "lunch",
-    "pre_training_snack",
-    "post_training_recovery_shake",
-    "dinner",
+PROMPT_VERSION = "puff-coach-v2"
+DAY_REQUIRED_FIELDS = [
+    "date",
+    "morning_session",
+    "afternoon_session",
+]
+
+SESSION_REQUIRED_FIELDS = [
+    "training_type",
+    "session_name",
+    "purpose",
+    "technique_focus",
+    "warmup",
+    "main_session",
+    "cooldown",
+    "duration_minutes",
+    "intensity",
+    "notes",
+]
+
+
+LEGACY_SESSION_FIELDS = [
+    "training_type",
+    "session_name",
+    "purpose",
+    "warmup",
+    "main_session",
+    "cooldown",
+    "duration_minutes",
+    "intensity",
+    "notes",
 ]
 
 
@@ -41,41 +64,37 @@ class WeeklyGenerationValidationError(ValueError):
     """Raised when the generated weekly plan fails structural/macro validation."""
 
 
-def _normalize_slot(name: str) -> str:
-    return str(name).strip().lower().replace(" ", "_").replace("-", "_")
+def _load_puff_system_prompt() -> str:
+    prompt_path = Path(__file__).parent / "prompts" / "puff_coach.txt"
+    if not prompt_path.exists():
+        raise FileNotFoundError(
+            f"System prompt file not found at {prompt_path}. "
+            "Please create prompts/puff_coach.txt."
+        )
+
+    prompt_content = prompt_path.read_text().strip()
+    if not prompt_content:
+        raise ValueError(f"System prompt file at {prompt_path} is empty")
+    return prompt_content
 
 
-MACRO_KEYS = ("calories", "protein_g", "carbohydrates_g", "fat_g")
-
-
-def _compute_daily_totals(day: Dict[str, Any]) -> Dict[str, float]:
-    """Sum meal-level macros for a single day. Python is the source of truth."""
-    totals: Dict[str, float] = {k: 0.0 for k in MACRO_KEYS}
-    meals = day.get("meals", {})
-    if not isinstance(meals, dict):
-        return totals
-    for meal in meals.values():
-        if not isinstance(meal, dict):
-            continue
-        for key in MACRO_KEYS:
-            value = _coerce_number(meal.get(key))
-            if value is not None:
-                totals[key] += value
-    return totals
-
-
-def _compute_weekly_totals(days: List[Dict[str, Any]]) -> Dict[str, float]:
-    """Sum Python-calculated daily totals across all days."""
-    totals: Dict[str, float] = {k: 0.0 for k in MACRO_KEYS}
-    for day in days:
-        daily = day.get("daily_totals", {})
-        if not isinstance(daily, dict):
-            continue
-        for key in MACRO_KEYS:
-            value = _coerce_number(daily.get(key))
-            if value is not None:
-                totals[key] += value
-    return totals
+def _default_puff_profile() -> Dict[str, Any]:
+    return {
+        "name": "Puff",
+        "sport": "triathlon",
+        "race_name": "Noosa Triathlon",
+        "race_date": "2026-10-28",
+        "race_distance": "olympic",
+        "current_level": "beginner",
+        "goals": ["finish"],
+        "weekly_training_days": 6,
+        "available_training_time": "before or after work",
+        "swim_background": "beginner",
+        "bike_background": "novice",
+        "run_background": "strongest discipline",
+        "injuries": "",
+        "strength_training": True,
+    }
 
 
 def _coerce_number(value: Any) -> float | None:
@@ -109,85 +128,100 @@ def _safe_doc_data(doc: Any) -> Dict[str, Any]:
     return data if isinstance(data, dict) else {}
 
 
+def _parse_race_date(profile: Dict[str, Any]) -> date | None:
+    athlete = profile.get("athlete", {}) if isinstance(profile, dict) else {}
+    race_date_str = ""
+    if isinstance(athlete, dict):
+        race_date_str = str(athlete.get("race_date") or "").strip()
+    if not race_date_str:
+        race_date_str = str(profile.get("race_date") or "").strip() if isinstance(profile, dict) else ""
+
+    if not race_date_str:
+        return None
+
+    try:
+        return datetime.strptime(race_date_str, "%Y-%m-%d").date()
+    except ValueError:
+        return None
+
+
+def _compute_weeks_until_race(profile: Dict[str, Any], current_date: date) -> int:
+    race_date = _parse_race_date(profile)
+    if not race_date:
+        return 0
+    delta_days = (race_date - current_date).days
+    if delta_days <= 0:
+        return 0
+    return (delta_days + 6) // 7
+
+
+def _phase_from_weeks(weeks_until_race: int) -> str:
+    if weeks_until_race == 0:
+        return "RACE WEEK"
+    if weeks_until_race <= 2:
+        return "TAPER"
+    if weeks_until_race <= 6:
+        return "PEAK"
+    if weeks_until_race <= 12:
+        return "BUILD"
+    if weeks_until_race <= 20:
+        return "BASE / DEVELOPMENT"
+    return "BASE BUILD"
+
+
 def _load_user_documents(db: admin_firestore.Client, user_id: str) -> Dict[str, Any]:
     user_ref = db.collection(USERS_COLLECTION).document(user_id)
+    user_doc = user_ref.get()
+
+    root_data = user_doc.to_dict() if user_doc.exists else {}
+    if not isinstance(root_data, dict):
+        root_data = {}
+
+    profile_from_root = root_data.get("profile", {})
+    if not isinstance(profile_from_root, dict):
+        profile_from_root = {}
+
+    feedback_history: List[Dict[str, Any]] = []
+    feedback_query = (
+        user_ref.collection("feedbackHistory")
+        .order_by("created_at", direction=admin_firestore.Query.DESCENDING)
+        .limit(60)
+    )
+    for doc in feedback_query.stream():
+        row = doc.to_dict() or {}
+        if isinstance(row, dict):
+            feedback_history.append(row)
+
+    legacy_profile = _safe_doc_data(user_ref.collection("profile").document("current").get())
+    profile = profile_from_root or legacy_profile
+    if not isinstance(profile, dict) or not profile:
+        profile = {"athlete": _default_puff_profile(), "timezone": "Australia/Brisbane"}
 
     return {
-        "profile": _safe_doc_data(user_ref.collection("profile").document("current").get()),
-        "nutrition_targets": _safe_doc_data(user_ref.collection("nutritionTargets").document("current").get()),
-        "preferences": _safe_doc_data(user_ref.collection("preferences").document("current").get()),
-        "training_plan": _safe_doc_data(user_ref.collection("trainingPlans").document("current").get()),
-        "favorites": [
-            d.to_dict() or {}
-            for d in user_ref.collection("favoriteMeals").stream()
-        ],
-        "disliked": [
-            d.to_dict() or {}
-            for d in user_ref.collection("dislikedMeals").stream()
-        ],
+        "profile": profile,
+        "feedback_history": feedback_history,
     }
 
 
-def _load_meal_history_last_4_weeks(db: admin_firestore.Client, user_id: str) -> List[Dict[str, Any]]:
-    user_ref = db.collection(USERS_COLLECTION).document(user_id)
-    cutoff = (date.today() - timedelta(days=28)).strftime("%Y-%m-%d")
-
-    query = (
-        user_ref.collection("mealHistory")
-        .where("date", ">=", cutoff)
-        .order_by("date", direction=admin_firestore.Query.DESCENDING)
-    )
-
-    rows: List[Dict[str, Any]] = []
-    for doc in query.stream():
-        item = doc.to_dict() or {}
-        if isinstance(item, dict):
-            rows.append(item)
-    return rows
-
-
 def _extract_history_signals(history: List[Dict[str, Any]]) -> Dict[str, Any]:
-    meal_names: List[str] = []
-    ingredient_counter: Counter[str] = Counter()
+    previous_sessions: List[str] = []
+    recently_used_workouts: List[str] = []
 
     for entry in history:
-        meals = entry.get("meals", {})
-        if isinstance(meals, dict):
-            meal_iter = meals.values()
-        elif isinstance(meals, list):
-            meal_iter = meals
-        else:
-            meal_iter = []
+        if not isinstance(entry, dict):
+            continue
 
-        for meal in meal_iter:
-            if not isinstance(meal, dict):
-                continue
+        session_name = entry.get("session_name") or entry.get("training_type")
+        if isinstance(session_name, str) and session_name.strip():
+            previous_sessions.append(session_name.strip())
 
-            name = meal.get("meal_name") or meal.get("name") or meal.get("title")
-            if isinstance(name, str) and name.strip():
-                meal_names.append(name.strip())
-
-            ingredients = meal.get("ingredients", [])
-            if not isinstance(ingredients, list):
-                continue
-
-            for ingredient in ingredients:
-                if not isinstance(ingredient, dict):
-                    continue
-                ing_name = (
-                    ingredient.get("name")
-                    or ingredient.get("item")
-                    or ingredient.get("food")
-                    or ingredient.get("ingredient")
-                )
-                if isinstance(ing_name, str) and ing_name.strip():
-                    ingredient_counter[ing_name.strip().lower()] += 1
-
-    recently_used_ingredients = [name for name, _ in ingredient_counter.most_common(40)]
+        workout_marker = entry.get("main_session")
+        if isinstance(workout_marker, str) and workout_marker.strip():
+            recently_used_workouts.append(workout_marker.strip())
 
     return {
-        "previous_meal_names": meal_names,
-        "recently_used_ingredients": recently_used_ingredients,
+        "previous_sessions": previous_sessions,
+        "recently_used_workouts": recently_used_workouts,
     }
 
 
@@ -197,46 +231,31 @@ def _build_generation_context(
     history: List[Dict[str, Any]],
 ) -> Dict[str, Any]:
     profile = user_docs.get("profile", {})
-    nutrition_targets = user_docs.get("nutrition_targets", {})
-    preferences = user_docs.get("preferences", {})
-    training_plan = user_docs.get("training_plan", {})
-    favorites = user_docs.get("favorites", [])
-    disliked = user_docs.get("disliked", [])
+    athlete_profile = profile.get("athlete", profile)
+    if not isinstance(athlete_profile, dict):
+        athlete_profile = _default_puff_profile()
+
+    if not athlete_profile.get("race_name"):
+        athlete_profile["race_name"] = "Noosa Triathlon"
+    if not athlete_profile.get("race_date"):
+        athlete_profile["race_date"] = "2026-10-28"
+
+    feedback_history = user_docs.get("feedback_history", [])
 
     history_signals = _extract_history_signals(history)
 
-    favorite_names = []
-    for m in favorites:
-        if not isinstance(m, dict):
-            continue
-        name = m.get("meal_name") or m.get("name") or m.get("title")
-        if isinstance(name, str) and name.strip():
-            favorite_names.append(name.strip())
-
-    disliked_names = []
-    for m in disliked:
-        if not isinstance(m, dict):
-            continue
-        name = m.get("meal_name") or m.get("name") or m.get("title")
-        if isinstance(name, str) and name.strip():
-            disliked_names.append(name.strip())
+    weeks_until_race = _compute_weeks_until_race(profile, date.today())
+    phase = _phase_from_weeks(weeks_until_race)
 
     return {
         "user_id": user_id,
-        "athlete_profile": profile,
-        "current_body_weight_kg": profile.get("current_weight_kg"),
-        "target_weight_kg": {
-            "min": profile.get("target_weight_min_kg"),
-            "max": profile.get("target_weight_max_kg"),
-        },
-        "nutrition_targets": nutrition_targets,
-        "training_week": training_plan.get("weekly_structure", {}),
-        "periodization_phase": training_plan.get("periodization_phase"),
-        "preferences": preferences,
-        "previous_meals_eaten": history_signals["previous_meal_names"],
-        "favourite_meals": favorite_names,
-        "disliked_meals": disliked_names,
-        "recently_used_ingredients": history_signals["recently_used_ingredients"],
+        "athlete_profile": athlete_profile,
+        "timezone": profile.get("timezone", "Australia/Brisbane"),
+        "weeks_until_race": weeks_until_race,
+        "phase": phase,
+        "previous_sessions": history_signals["previous_sessions"],
+        "feedback_history": feedback_history,
+        "recently_used_workouts": history_signals["recently_used_workouts"],
     }
 
 
@@ -244,87 +263,46 @@ def _build_user_prompt(context: Dict[str, Any]) -> str:
     context_json = json.dumps(serialize_firestore_response(context), ensure_ascii=False, indent=2)
 
     return (
-        "You are an elite sprint nutrition coach. Generate a 7-day sprint nutrition meal plan "
-        "using the athlete memory context below.\n\n"
+        "Generate a 7-day triathlon training plan using the athlete context below.\n\n"
         "ATHLETE MEMORY CONTEXT (JSON):\n"
         f"{context_json}\n\n"
-        "SPRINT NUTRITION PRINCIPLES:\n"
-        "Apply these principles to every day's plan:\n"
-        "- Carbohydrate periodisation: increase carbs on high-intensity sprint/speed days, "
-        "reduce on rest/recovery days. Carbs fuel sprint performance — do not restrict them "
-        "on training days.\n"
-        "- Pre-training nutrition: include a carbohydrate-rich meal or snack 1-2 hours before "
-        "the session. Use pre_training_snack slot for this.\n"
-        "- Post-training recovery: prioritise fast-digesting protein (whey shake, Greek yogurt) "
-        "and moderate carbs immediately after training. Use post_training_recovery_shake slot.\n"
-        "- Protein distribution: spread protein evenly across all 6 meals. Aim for "
-        "25-40g per meal rather than front- or back-loading.\n"
-        "- Breakfast: always include protein and complex carbs to prime muscle protein synthesis "
-        "after overnight fast.\n"
-        "- Food variety: rotate protein sources across the week (chicken, fish, beef, eggs, "
-        "dairy, legumes). Rotate carb sources (oats, rice, potato, fruit, quinoa).\n"
-        "- Anti-inflammatory recovery foods: include omega-3 sources (salmon, sardines, "
-        "walnuts, flaxseed) at least twice per week.\n\n"
-        "MEMORY RULES (strictly enforce):\n"
-        "1) Do not repeat meal names from previous_meals_eaten unless no practical alternative exists.\n"
-        "2) Prioritise favourite_meals whenever they fit the day's targets and training demand.\n"
-        "3) Never include disliked_meals or any foods listed in allergies/exclusions/preferences.\n"
-        "4) Use recently_used_ingredients sparingly — introduce variety.\n\n"
-        "ARITHMETIC NOTE:\n"
-        "Do NOT calculate daily_totals or weekly_totals — the application computes all totals "
-        "from meal-level macros automatically. Omit those fields entirely. "
-        "Focus on realistic, well-portioned meals. Small rounding differences in meal macros "
-        "are acceptable.\n\n"
+        "PERIODISATION RULES (strict):\n"
+        "- 20+ weeks: BASE BUILD\n"
+        "- 12-20 weeks: BASE / DEVELOPMENT\n"
+        "- 6-12 weeks: BUILD\n"
+        "- 3-6 weeks: PEAK\n"
+        "- 1-2 weeks: TAPER\n"
+        "- Race week: RACE WEEK\n"
+        "Use phase-appropriate volume and intensity for the athlete level and race distance.\n\n"
+        "SESSION RULES:\n"
+        "- Include swim, bike, run, and recovery across the week.\n"
+        "- Include strength sessions when athlete_profile.strength_training is true.\n"
+        "- Keep progression safe and practical.\n"
+        "- Respect injuries and available training time.\n"
+        "- Use specific workout details in main_session.\n\n"
         "OUTPUT RULES:\n"
         "- Return ONLY valid JSON with no markdown, no prose, no code fences.\n"
-        "- Do not include daily_totals or weekly_totals anywhere in the response.\n"
-        "- Every meal must include: meal_name, ingredients (list), calories, protein_g, "
-        "carbohydrates_g, fat_g.\n\n"
+        "- Return exactly 7 day entries in days.\n"
+        "- duration_minutes should be numeric when possible.\n\n"
         "REQUIRED JSON SHAPE:\n"
         "{\n"
-        "  \"weekly_overview\": {\n"
-        "    \"training_focus\": \"...\",\n"
-        "    \"nutrition_focus\": \"...\",\n"
-        "    \"recovery_priorities\": \"...\"\n"
-        "  },\n"
+        "  \"week_overview\": \"...\",\n"
+        "  \"phase\": \"BASE BUILD | BASE / DEVELOPMENT | BUILD | PEAK | TAPER | RACE WEEK\",\n"
+        "  \"weeks_until_race\": number,\n"
         "  \"days\": [\n"
         "    {\n"
         "      \"date\": \"YYYY-MM-DD\",\n"
-        "      \"day_name\": \"Monday\",\n"
-        "      \"training_type\": \"Sprint session | Strength | Recovery | Rest\",\n"
-        "      \"daily_targets\": {\n"
-        "        \"calories\": number,\n"
-        "        \"protein_g\": number,\n"
-        "        \"carbohydrates_g\": number,\n"
-        "        \"fat_g\": number\n"
-        "      },\n"
-        "      \"meals\": {\n"
-        "        \"breakfast\": {\n"
-        "          \"meal_name\": \"...\",\n"
-        "          \"ingredients\": [{\"name\": \"...\", \"quantity_g_ml\": number}],\n"
-        "          \"calories\": number,\n"
-        "          \"protein_g\": number,\n"
-        "          \"carbohydrates_g\": number,\n"
-        "          \"fat_g\": number\n"
-        "        },\n"
-        "        \"morning_tea\": { ... },\n"
-        "        \"lunch\": { ... },\n"
-        "        \"pre_training_snack\": { ... },\n"
-        "        \"post_training_recovery_shake\": { ... },\n"
-        "        \"dinner\": { ... }\n"
-        "      },\n"
-        "      \"fueling_strategy\": \"One sentence describing the day's fueling approach.\"\n"
+        "      \"training_type\": \"Swim | Bike | Run | Brick | Strength | Recovery | Rest\",\n"
+        "      \"session_name\": \"...\",\n"
+        "      \"purpose\": \"...\",\n"
+        "      \"warmup\": \"...\",\n"
+        "      \"main_session\": \"...\",\n"
+        "      \"cooldown\": \"...\",\n"
+        "      \"duration_minutes\": number,\n"
+        "      \"intensity\": \"Easy | Moderate | Tempo | Threshold | VO2 | Race Pace\",\n"
+        "      \"notes\": \"...\"\n"
         "    }\n"
-        "  ],\n"
-        "  \"shopping_list\": {\n"
-        "    \"protein\": [...],\n"
-        "    \"carbohydrates\": [...],\n"
-        "    \"vegetables\": [...],\n"
-        "    \"fruit\": [...],\n"
-        "    \"dairy\": [...],\n"
-        "    \"fats\": [...],\n"
-        "    \"other\": [...]\n"
-        "  }\n"
+        "  ]\n"
         "}\n"
     )
 
@@ -341,35 +319,126 @@ def _extract_token_usage(response: Any) -> Dict[str, Any]:
     }
 
 
-def _call_gemini_with_context(context: Dict[str, Any]) -> Tuple[Dict[str, Any], Dict[str, Any], str]:
-    system_prompt = _load_system_prompt()
-    client = _initialize_client()
-    user_prompt = _build_user_prompt(context)
-
-    response = client.models.generate_content(
-        model=GEMINI_MODEL,
-        contents=[system_prompt, user_prompt],
-        config=types.GenerateContentConfig(response_mime_type="application/json"),
-    )
-
-    if not getattr(response, "text", None):
+def _extract_json_object_from_response(response_text: str) -> Dict[str, Any]:
+    """Extract and parse exactly one JSON object from a Gemini text response."""
+    text = str(response_text or "").strip()
+    if not text:
         raise ValueError("Gemini returned an empty response")
 
-    response_text = str(response.text).strip()
-    plan = json.loads(response_text)
+    if text.startswith("```"):
+        lines = text.splitlines()
+        if lines and lines[0].strip().startswith("```"):
+            lines = lines[1:]
+        if lines and lines[-1].strip() == "```":
+            lines = lines[:-1]
+        text = "\n".join(lines).strip()
 
-    if not isinstance(plan, dict):
+    first_brace = text.find("{")
+    last_brace = text.rfind("}")
+    if first_brace == -1 or last_brace == -1 or last_brace < first_brace:
+        raise ValueError("Gemini response does not contain a valid JSON object boundary")
+
+    cleaned = text[first_brace:last_brace + 1]
+
+    try:
+        parsed, parsed_end = json.JSONDecoder().raw_decode(cleaned)
+    except json.JSONDecodeError as exc:
+        logger.error(
+            "Failed to parse Gemini JSON. Error: %s\n"
+            "--- FIRST 500 chars ---\n%s\n"
+            "--- LAST 500 chars ---\n%s",
+            exc,
+            cleaned[:500],
+            cleaned[-500:],
+        )
+        raise ValueError(f"Gemini returned invalid JSON after cleanup: {exc}") from exc
+
+    trailing = cleaned[parsed_end:].strip()
+    if trailing:
+        logger.warning("Gemini response contained trailing data after first JSON object; ignoring trailing content.")
+
+    if not isinstance(parsed, dict):
         raise ValueError("Gemini response JSON is not an object")
 
-    return plan, _extract_token_usage(response), GEMINI_MODEL
+    return parsed
 
 
-def _validate_generated_plan(plan: Dict[str, Any], required_slots: List[str]) -> Dict[str, Any]:
-    """
-    Validate plan structure and meal-level macros.
-    Python computes and overwrites daily_totals — Gemini arithmetic is not trusted.
-    """
+def _call_gemini_with_context(context: Dict[str, Any]) -> Tuple[Dict[str, Any], Dict[str, Any], str]:
+    system_prompt = _load_puff_system_prompt()
+    client = _initialize_client()
+    user_prompt = _build_user_prompt(context)
+    last_error: ValueError | None = None
+
+    for attempt in range(1, 3):
+        response = client.models.generate_content(
+            model=GEMINI_MODEL,
+            contents=[system_prompt, user_prompt],
+            config=types.GenerateContentConfig(
+                response_mime_type="application/json",
+                temperature=1,
+                max_output_tokens=8192,
+            ),
+        )
+
+        if not getattr(response, "text", None):
+            raise ValueError("Gemini returned an empty response")
+
+        response_text = str(response.text).strip()
+        logger.debug(
+            "Gemini raw response (pre-cleanup) --- FIRST 500 ---\n%s",
+            response_text[:500],
+        )
+        logger.debug(
+            "Gemini raw response (pre-cleanup) --- LAST 500 ---\n%s",
+            response_text[-500:],
+        )
+
+        try:
+            plan = _extract_json_object_from_response(response_text)
+            return plan, _extract_token_usage(response), GEMINI_MODEL
+        except ValueError as exc:
+            last_error = exc
+            logger.warning(
+                "Gemini JSON parse failed on attempt %s/2. Last 1000 chars of response:\n%s",
+                attempt,
+                response_text[-1000:],
+            )
+            if attempt == 2:
+                raise
+
+    raise last_error or ValueError("Gemini JSON generation failed")
+
+
+def _validate_session_object(
+    session_payload: Dict[str, Any],
+    session_label: str,
+    errors: List[str],
+) -> None:
+    if not isinstance(session_payload, dict):
+        errors.append(f"{session_label} must be an object")
+        return
+
+    for field in SESSION_REQUIRED_FIELDS:
+        if field not in session_payload:
+            errors.append(f"{session_label}.{field} is missing")
+
+    duration_value = session_payload.get("duration_minutes")
+    if _coerce_number(duration_value) is None:
+        errors.append(f"{session_label}.duration_minutes missing or non-numeric")
+
+
+def _validate_generated_plan(plan: Dict[str, Any], required_fields: List[str]) -> Dict[str, Any]:
+    """Validate weekly triathlon training plan structure."""
     errors: List[str] = []
+
+    if not isinstance(plan.get("week_overview"), (str, dict)):
+        errors.append("'week_overview' must be a string or object")
+
+    if not plan.get("phase"):
+        errors.append("'phase' is required")
+
+    if plan.get("weeks_until_race") in (None, ""):
+        errors.append("'weeks_until_race' is required")
 
     days = plan.get("days")
     if not isinstance(days, list):
@@ -385,34 +454,22 @@ def _validate_generated_plan(plan: Dict[str, Any], required_slots: List[str]) ->
             errors.append(f"{prefix} must be an object")
             continue
 
-        if not day.get("date"):
-            errors.append(f"{prefix}.date is missing")
+        for field in required_fields:
+            if field not in day:
+                errors.append(f"{prefix}.{field} is missing")
 
-        meals = day.get("meals")
-        if not isinstance(meals, dict):
-            errors.append(f"{prefix}.meals must be an object")
-            continue
+        morning_session = day.get("morning_session")
+        _validate_session_object(morning_session, f"{prefix}.morning_session", errors)
 
-        present_slots = {_normalize_slot(s) for s in meals.keys()}
-        for slot in required_slots:
-            if _normalize_slot(slot) not in present_slots:
-                errors.append(f"{prefix}.meals missing slot: {slot}")
+        afternoon_session = day.get("afternoon_session")
+        _validate_session_object(afternoon_session, f"{prefix}.afternoon_session", errors)
 
-        for meal_key, meal in meals.items():
-            if not isinstance(meal, dict):
-                errors.append(f"{prefix}.meals.{meal_key} must be an object")
-                continue
-            for macro_key in MACRO_KEYS:
-                if _coerce_number(meal.get(macro_key)) is None:
-                    errors.append(f"{prefix}.meals.{meal_key}.{macro_key} missing or non-numeric")
-
-        # Python is the source of truth: compute and overwrite daily_totals regardless
-        # of whether Gemini provided them or what values it used.
-        day["daily_totals"] = _compute_daily_totals(day)
-
-    shopping = plan.get("shopping_list")
-    if not isinstance(shopping, dict) or not shopping:
-        errors.append("shopping_list missing or empty")
+        # Explicit legacy guard to avoid accepting single-session day schema.
+        for legacy_field in LEGACY_SESSION_FIELDS:
+            if legacy_field in day:
+                errors.append(
+                    f"{prefix}.{legacy_field} should be nested under morning_session/afternoon_session"
+                )
 
     if errors:
         raise WeeklyGenerationValidationError("; ".join(errors))
@@ -420,7 +477,7 @@ def _validate_generated_plan(plan: Dict[str, Any], required_slots: List[str]) ->
     return {
         "valid": True,
         "days": len(days),
-        "required_slots": required_slots,
+        "required_fields": required_fields,
     }
 
 
@@ -437,7 +494,7 @@ def _compute_week_window() -> Tuple[str, str, str]:
 
 def generate_weekly_plan_with_memory(user_id: str = DEFAULT_USER_ID) -> Dict[str, Any]:
     """
-    Generate and persist a weekly meal plan using athlete memory data.
+    Generate and persist a weekly triathlon training plan using athlete memory data.
 
     Writes:
     - users/{userId}/weeklyPlans/{weekId}
@@ -466,24 +523,18 @@ def generate_weekly_plan_with_memory(user_id: str = DEFAULT_USER_ID) -> Dict[str
 
     try:
         user_docs = _load_user_documents(db, user_id)
-        history = _load_meal_history_last_4_weeks(db, user_id)
+        history: List[Dict[str, Any]] = []
         context = _build_generation_context(user_id=user_id, user_docs=user_docs, history=history)
 
-        preferences = user_docs.get("preferences", {})
-        raw_slots = preferences.get("preferred_daily_structure")
-        required_slots = [
-            _normalize_slot(slot)
-            for slot in raw_slots
-            if isinstance(slot, str) and slot.strip()
-        ] if isinstance(raw_slots, list) else []
-        if not required_slots:
-            required_slots = DEFAULT_MEAL_SLOTS
+        required_fields = list(DAY_REQUIRED_FIELDS)
 
         plan, token_usage, model_name = _call_gemini_with_context(context)
-        validation_summary = _validate_generated_plan(plan, required_slots)
+        validation_summary = _validate_generated_plan(plan, required_fields)
 
-        # Overwrite with Python-computed weekly totals. Gemini arithmetic is not trusted.
-        plan["weekly_totals"] = _compute_weekly_totals(plan.get("days", []))
+        if "weeks_until_race" not in plan:
+            plan["weeks_until_race"] = context.get("weeks_until_race", 0)
+        if not plan.get("phase"):
+            plan["phase"] = context.get("phase", "RACE WEEK")
 
         success = True
 
@@ -497,11 +548,11 @@ def generate_weekly_plan_with_memory(user_id: str = DEFAULT_USER_ID) -> Dict[str
             "generation_id": generation_id,
             "model": model_name,
             "prompt_version": PROMPT_VERSION,
-            "meal_plan": plan,
+            "training_plan": plan,
             "days": plan.get("days", []),
-            "weekly_overview": plan.get("weekly_overview", {}),
-            "weekly_totals": plan.get("weekly_totals", {}),
-            "shopping_list": plan.get("shopping_list", {}),
+            "week_overview": plan.get("week_overview", ""),
+            "phase": plan.get("phase", context.get("phase", "RACE WEEK")),
+            "weeks_until_race": plan.get("weeks_until_race", context.get("weeks_until_race", 0)),
             "validation_summary": validation_summary,
             "source": "weekly_generation_service",
         }

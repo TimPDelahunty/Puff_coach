@@ -30,7 +30,7 @@ def _initialize_bot() -> Bot:
     """
     if not TELEGRAM_BOT_TOKEN:
         raise ValueError(
-            "TELEGRAM_BOT_TOKEN is not set. "
+            "PUFF_TELEGRAM_BOT_TOKEN is not set. "
             "Please add it to your .env file."
         )
 
@@ -88,7 +88,7 @@ def send_message(message: str) -> Message:
 
     if not TELEGRAM_CHAT_ID:
         raise ValueError(
-            "TELEGRAM_CHAT_ID is not set. "
+            "PUFF_TELEGRAM_CHAT_ID is not set. "
             "Please add it to your .env file."
         )
 

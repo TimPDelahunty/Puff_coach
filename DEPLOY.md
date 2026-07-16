@@ -396,7 +396,7 @@ Use automation endpoints with the `X-Automation-Key` header.
 
 ### Automate Daily Meal Delivery (`/automation/send-today`)
 
-Create a Cloud Scheduler job to send today's meals every morning.
+Create a Cloud Scheduler job to send today's meals every morning at 6:30 AM Australia time.
 
 #### Via Google Cloud Console
 
@@ -404,8 +404,8 @@ Create a Cloud Scheduler job to send today's meals every morning.
 2. Click "Create Job"
 3. Configure:
    - **Name:** `send-daily-meals`
-   - **Frequency:** `0 7 * * *` (7 AM every day - adjust timezone as needed)
-   - **Timezone:** Select your timezone
+  - **Frequency:** `30 6 * * *`
+  - **Timezone:** `Australia/Melbourne`
    - **Execution timeout:** 60 seconds
 
 4. Click "Continue"
@@ -422,8 +422,8 @@ Create a Cloud Scheduler job to send today's meals every morning.
 
 ```bash
 gcloud scheduler jobs create http send-daily-meals \
-  --schedule="0 7 * * *" \
-  --timezone="America/Chicago" \
+  --schedule="30 6 * * *" \
+  --timezone="Australia/Melbourne" \
   --uri="https://meal-planner-xxxxx.run.app/automation/send-today" \
   --http-method=POST \
   --headers="X-Automation-Key=<AUTOMATION_SECRET>" \
@@ -438,7 +438,7 @@ Create a separate job for weekly plan generation:
 ```bash
 gcloud scheduler jobs create http generate-weekly-plan \
   --schedule="0 19 * * 0" \
-  --timezone="America/Chicago" \
+  --timezone="Australia/Melbourne" \
   --uri="https://meal-planner-xxxxx.run.app/automation/generate-week" \
   --http-method=POST \
   --headers="X-Automation-Key=<AUTOMATION_SECRET>"
@@ -451,7 +451,7 @@ This generates a new plan every Sunday at 7 PM.
 ```bash
 gcloud scheduler jobs create http send-week-summary \
   --schedule="0 7 * * MON" \
-  --timezone="America/Chicago" \
+  --timezone="Australia/Melbourne" \
   --uri="https://meal-planner-xxxxx.run.app/automation/send-week-summary" \
   --http-method=POST \
   --headers="X-Automation-Key=<AUTOMATION_SECRET>"

@@ -1,5 +1,5 @@
 """
-Automation business logic for scheduled nutrition coach workflows.
+Automation business logic for scheduled triathlon coach workflows.
 
 This module is intentionally endpoint-agnostic. FastAPI routes should call these
 functions and only handle HTTP request/response concerns.
@@ -30,12 +30,17 @@ def _get_user_ref(user_id: str):
 def _get_user_timezone(user_id: str) -> ZoneInfo:
     user_ref = _get_user_ref(user_id)
 
-    timezone_name = "UTC"
+    timezone_name = "Australia/Brisbane"
     user_doc = user_ref.get()
     if user_doc.exists:
         root_data = user_doc.to_dict() or {}
-        timezone_name = str(root_data.get("timezone") or "UTC")
+        timezone_name = str(root_data.get("timezone") or "Australia/Brisbane")
 
+        profile_data = root_data.get("profile", {})
+        if isinstance(profile_data, dict):
+            timezone_name = str(profile_data.get("timezone") or timezone_name)
+
+    # Legacy fallback for older profile/current path
     profile_doc = user_ref.collection("profile").document("current").get()
     if profile_doc.exists:
         profile_data = profile_doc.to_dict() or {}
@@ -66,11 +71,14 @@ def _find_today_day_payload(weekly_doc: Dict[str, Any], today_date: str, day_nam
     if not isinstance(weekly_doc, dict):
         return None
 
-    # Preferred source: meal_plan.days[]
-    meal_plan = weekly_doc.get("meal_plan", {})
+    # Preferred source: training_plan.days[]
+    training_plan = weekly_doc.get("training_plan", {})
+    legacy_meal_plan = weekly_doc.get("meal_plan", {})
     days = []
-    if isinstance(meal_plan, dict) and isinstance(meal_plan.get("days"), list):
-        days = meal_plan.get("days", [])
+    if isinstance(training_plan, dict) and isinstance(training_plan.get("days"), list):
+        days = training_plan.get("days", [])
+    elif isinstance(legacy_meal_plan, dict) and isinstance(legacy_meal_plan.get("days"), list):
+        days = legacy_meal_plan.get("days", [])
     elif isinstance(weekly_doc.get("days"), list):
         days = weekly_doc.get("days", [])
 
@@ -93,145 +101,141 @@ def _pick(source: Dict[str, Any], keys: List[str], default: Any = "N/A") -> Any:
     return default
 
 
-def _format_today_message(day_payload: Dict[str, Any]) -> str:
-    training_type = _pick(day_payload, ["training_type", "training", "session_type"], "Recovery / Rest")
+def _infer_sport(training_type: str, session_name: str) -> str:
+    text = f"{training_type} {session_name}".lower()
+    if "brick" in text:
+        return "Bike + Run (Brick)"
+    if "swim" in text:
+        return "Swim"
+    if "bike" in text or "cycle" in text or "ride" in text:
+        return "Bike"
+    if "run" in text:
+        return "Run"
+    if "strength" in text or "gym" in text:
+        return "Strength"
+    if "rest" in text or "recovery" in text:
+        return "Recovery"
+    return "Triathlon"
 
-    targets = day_payload.get("daily_targets", {})
-    if not isinstance(targets, dict):
-        targets = {}
 
-    calories_target = _pick(targets, ["calories", "kcal", "calories_target"])
-    protein_target = _pick(targets, ["protein_g", "protein", "protein_grams"])
-    carbs_target = _pick(targets, ["carbohydrates_g", "carbs_g", "carbohydrates", "carbs", "carbohydrate_g"])
-    fat_target = _pick(targets, ["fat_g", "fat", "fats"])
+def _session_emoji(training_type: str, session_name: str) -> str:
+    text = f"{training_type} {session_name}".lower()
+    if "brick" in text:
+        return "🔥"
+    if "swim" in text:
+        return "🏊"
+    if "bike" in text or "cycle" in text or "ride" in text:
+        return "🚴"
+    if "run" in text:
+        return "🏃"
+    if "strength" in text or "gym" in text:
+        return "🏋️"
+    if "recovery" in text or "mobility" in text:
+        return "🧘"
+    if "rest" in text:
+        return "😴"
+    return "🏃"
 
-    meal_emoji = {
-        "breakfast": "🥣",
-        "morning_tea": "🍎",
-        "lunch": "🍗",
-        "pre_training_snack": "⚡",
-        "post_training_recovery_shake": "🥤",
-        "dinner": "🍽️",
-    }
 
-    meal_labels = {
-        "breakfast": "Breakfast",
-        "morning_tea": "Morning Tea",
-        "lunch": "Lunch",
-        "pre_training_snack": "Pre-Training Snack",
-        "post_training_recovery_shake": "Post-Training Recovery Shake",
-        "dinner": "Dinner",
-    }
+def _format_weekly_session_summary(label: str, session_payload: Dict[str, Any]) -> List[str]:
+    training_type = str(_pick(session_payload, ["training_type"], "")).strip()
+    session_name = str(_pick(session_payload, ["session_name"], "")).strip()
+    if not training_type and not session_name:
+        return []
+
+    primary_text = training_type or session_name
+    detail_text = session_name if session_name and session_name != training_type else ""
+    session_text = primary_text if not detail_text else f"{primary_text} — {detail_text}"
+    emoji = _session_emoji(training_type, session_name)
+
+    return [
+        label,
+        f"{emoji} {session_text}",
+    ]
+
+
+def _format_week_beginning(week_start: str) -> str:
+    try:
+        return datetime.strptime(week_start, "%Y-%m-%d").strftime("%-d %B %Y")
+    except ValueError:
+        return week_start
+
+
+def _format_day_heading(day_payload: Dict[str, Any]) -> str:
+    date_text = str(day_payload.get("date") or "").strip()
+    if date_text:
+        try:
+            return datetime.strptime(date_text, "%Y-%m-%d").strftime("%A").upper()
+        except ValueError:
+            pass
+    return str(_pick(day_payload, ["day_name", "day", "weekday"], "DAY")).upper()
+
+
+def _format_session_block(title: str, session_payload: Dict[str, Any]) -> List[str]:
+    training_type = str(_pick(session_payload, ["training_type", "sport", "discipline"], "Recovery"))
+    session_name = str(_pick(session_payload, ["session_name", "name", "title"], "Recovery Session"))
+    duration = _pick(session_payload, ["duration_minutes", "duration"], "N/A")
+    intensity = _pick(session_payload, ["intensity"], "N/A")
+    purpose = _pick(session_payload, ["purpose", "training_goal"], "N/A")
+    technique_focus = _pick(session_payload, ["technique_focus", "focus"], "N/A")
+    workout = _pick(session_payload, ["main_session", "workout"], "N/A")
+    notes = _pick(session_payload, ["notes", "coach_notes"], "N/A")
+
+    return [
+        title,
+        "",
+        f"<b>Sport:</b> {_infer_sport(training_type, session_name)}",
+        f"<b>Session:</b> {session_name}",
+        f"<b>Duration:</b> {duration}",
+        f"<b>Intensity:</b> {intensity}",
+        "",
+        f"<b>Purpose:</b> {purpose}",
+        "",
+        f"<b>Technique Focus:</b> {technique_focus}",
+        "",
+        f"<b>Workout:</b> {workout}",
+        "",
+        f"<b>Coach Notes:</b> {notes}",
+    ]
+
+
+def _format_today_message(day_payload: Dict[str, Any], weekly_doc: Dict[str, Any], date_text: str) -> str:
+    morning_session = day_payload.get("morning_session")
+    if not isinstance(morning_session, dict):
+        # Backward compatibility for single-session day payload shape.
+        morning_session = day_payload
+
+    afternoon_session = day_payload.get("afternoon_session")
+    if not isinstance(afternoon_session, dict):
+        afternoon_session = None
+
+    phase = _pick(weekly_doc, ["phase"], "N/A")
+    weeks_until_race = _pick(weekly_doc, ["weeks_until_race"], "N/A")
 
     lines: List[str] = [
-        "<b>🍽️ Today's Sprint Nutrition Plan</b>",
+        "🏊🚴🏃 <b>Puff Triathlon Coach</b>",
         "",
-        "<b>🏃 Training:</b>",
-        f"{training_type}",
-        "",
-        "<b>🎯 Daily Targets:</b>",
-        f"{calories_target} kcal | {protein_target}g Protein | {carbs_target}g Carbs | {fat_target}g Fat",
+        f"<b>Date:</b> {date_text}",
+        f"<b>Race countdown:</b> {weeks_until_race} weeks away",
+        f"<b>Training phase:</b> {phase}",
         "",
     ]
 
-    meals = day_payload.get("meals", {})
-    if isinstance(meals, list):
-        # Convert list to indexed keys when slot labels are unavailable.
-        meals = {f"meal_{idx+1}": item for idx, item in enumerate(meals) if isinstance(item, dict)}
+    lines.extend(_format_session_block("🌅 <b>MORNING SESSION</b>", morning_session))
+    lines.extend(["", ""])
 
-    if not isinstance(meals, dict):
-        meals = {}
-
-    ordered_slots = [
-        "breakfast",
-        "morning_tea",
-        "lunch",
-        "pre_training_snack",
-        "post_training_recovery_shake",
-        "dinner",
-    ]
-
-    used_slots = set()
-    for slot in ordered_slots + [k for k in meals.keys() if k not in ordered_slots]:
-        meal = meals.get(slot)
-        if not isinstance(meal, dict):
-            continue
-        if slot in used_slots:
-            continue
-        used_slots.add(slot)
-
-        title = _pick(meal, ["meal_name", "name", "title"], slot.replace("_", " ").title())
-        emoji = meal_emoji.get(slot, "🍴")
-        label = meal_labels.get(slot, slot.replace("_", " ").title())
-
-        lines.append(f"<b>{emoji} {label}: {title}</b>")
-        lines.append("")
-        lines.append("<b>The Plate:</b>")
-
-        ingredients = meal.get("ingredients", [])
-        if not isinstance(ingredients, list):
-            ingredients = []
-
-        if ingredients:
-            for ingredient in ingredients:
-                if isinstance(ingredient, dict):
-                    ing_name = _pick(ingredient, ["name", "item", "food", "ingredient", "description"], "Ingredient")
-                    ing_qty = _pick(ingredient, ["quantity_g_ml", "quantity", "amount", "grams", "serving"], "")
-                    if ing_qty:
-                        lines.append(f"• {ing_qty} {ing_name}")
-                    else:
-                        lines.append(f"• {ing_name}")
-                else:
-                    lines.append(f"• {ingredient}")
-        else:
-            lines.append("• No ingredients provided")
-
-        calories = _pick(meal, ["calories", "kcal", "calories_target"])
-        protein = _pick(meal, ["protein_g", "protein", "protein_grams"])
-        carbs = _pick(meal, ["carbohydrates_g", "carbs_g", "carbohydrates", "carbs", "carbohydrate_g"])
-        fat = _pick(meal, ["fat_g", "fat", "fats"])
-
-        lines.append("")
-        lines.append("<b>Macros:</b>")
-        lines.append(f"{calories} kcal | {protein}g Protein | {carbs}g Carbs | {fat}g Fat")
-        lines.append("")
-
-    daily_totals = day_payload.get("daily_totals", {})
-    if not isinstance(daily_totals, dict):
-        daily_totals = {}
-
-    lines.append("<b>📊 Daily Summary:</b>")
-    lines.append("")
-    lines.append(f"<b>Total Calories:</b> {_pick(daily_totals, ['calories', 'kcal'], 'N/A')} kcal")
-    lines.append(f"<b>Total Protein:</b> {_pick(daily_totals, ['protein_g', 'protein'], 'N/A')}g")
-    lines.append(f"<b>Total Carbohydrates:</b> {_pick(daily_totals, ['carbohydrates_g', 'carbs_g', 'carbohydrates', 'carbs'], 'N/A')}g")
-    lines.append(f"<b>Total Fat:</b> {_pick(daily_totals, ['fat_g', 'fat', 'fats'], 'N/A')}g")
-    lines.append("")
-
-    fueling = _pick(day_payload, ["fueling_strategy", "fueling_explanation", "strategy", "coach_note", "notes"], "")
-    if fueling:
-        lines.append("<b>⚡ Fueling Strategy:</b>")
-        lines.append(f"{fueling}")
+    if afternoon_session:
+        lines.extend(_format_session_block("🌆 <b>AFTERNOON SESSION</b>", afternoon_session))
+    else:
+        lines.extend(
+            [
+                "🌆 <b>AFTERNOON SESSION</b>",
+                "",
+                "Recovery / No scheduled session",
+            ]
+        )
 
     return "\n".join(lines).strip()
-
-
-def _summarize_shopping_list(shopping_list: Dict[str, Any]) -> str:
-    if not isinstance(shopping_list, dict):
-        return "No shopping list available"
-
-    lines: List[str] = []
-    total_items = 0
-    for category, items in shopping_list.items():
-        if isinstance(items, list):
-            count = len(items)
-            total_items += count
-            lines.append(f"• {str(category).title()}: {count} items")
-
-    if not lines:
-        return "No shopping list available"
-
-    return f"Total items: {total_items}\n" + "\n".join(lines)
 
 
 def run_generate_week_automation(user_id: str = DEFAULT_USER_ID) -> Dict[str, Any]:
@@ -241,13 +245,11 @@ def run_generate_week_automation(user_id: str = DEFAULT_USER_ID) -> Dict[str, An
     generated_at = datetime.utcnow().strftime("%Y-%m-%d %H:%M:%S UTC")
 
     message = (
-        "✅ Weekly Sprint Nutrition Plan Generated\n\n"
+        "✅ Weekly Triathlon Training Plan Generated\n\n"
         "Week:\n"
         f"{week_id}\n\n"
-        "Meals planned:\n"
+        "Sessions planned:\n"
         "7 days\n\n"
-        "Shopping list:\n"
-        "Ready\n\n"
         "Generated:\n"
         f"{generated_at}"
     )
@@ -295,7 +297,7 @@ def run_send_today_automation(user_id: str = DEFAULT_USER_ID) -> Dict[str, Any]:
     if not isinstance(day_payload, dict) or not day_payload:
         raise ValueError(f"No day document found for date={week_window['today']}")
 
-    message = _format_today_message(day_payload)
+    message = _format_today_message(day_payload, weekly_data, week_window["today"])
     send_message(message)
 
     return {
@@ -316,45 +318,74 @@ def run_send_week_summary_automation(user_id: str = DEFAULT_USER_ID) -> Dict[str
         raise ValueError(f"No weekly plan found for week_id={week_window['week_id']}")
 
     weekly_data = week_doc.to_dict() or {}
-    meal_plan = weekly_data.get("meal_plan", {})
+    training_plan = weekly_data.get("training_plan", {})
 
-    overview = {}
-    if isinstance(meal_plan, dict):
-        overview = meal_plan.get("weekly_overview") or weekly_data.get("weekly_overview") or {}
-    if not isinstance(overview, dict):
-        overview = {}
+    overview = ""
+    if isinstance(training_plan, dict):
+        overview = str(training_plan.get("week_overview") or weekly_data.get("week_overview") or "")
+    days = training_plan.get("days", []) if isinstance(training_plan, dict) else []
+    if not isinstance(days, list) or not days:
+        fallback_days = weekly_data.get("days", [])
+        days = fallback_days if isinstance(fallback_days, list) else []
 
-    weekly_totals = {}
-    if isinstance(meal_plan, dict):
-        weekly_totals = meal_plan.get("weekly_totals") or weekly_data.get("weekly_totals") or {}
-    if not isinstance(weekly_totals, dict):
-        weekly_totals = {}
-
-    shopping_list = {}
-    if isinstance(meal_plan, dict):
-        shopping_list = meal_plan.get("shopping_list") or weekly_data.get("shopping_list") or {}
-    if not isinstance(shopping_list, dict):
-        shopping_list = {}
-
-    training_overview = overview.get("training_overview") or overview.get("training_focus") or "Sprint + strength microcycle"
-    weekly_calorie_target = (
-        weekly_totals.get("total_weekly_calories")
-        or weekly_totals.get("weekly_calories")
-        or weekly_totals.get("total_calories")
+    phase = str(weekly_data.get("phase") or (training_plan.get("phase") if isinstance(training_plan, dict) else "") or "N/A")
+    weeks_until_race = str(
+        weekly_data.get("weeks_until_race")
+        or (training_plan.get("weeks_until_race") if isinstance(training_plan, dict) else "")
         or "N/A"
     )
-    nutrition_focus = overview.get("nutrition_focus") or "Fuel quality sessions, support body recomposition, maintain protein targets"
-    recovery_priorities = overview.get("recovery_priorities") or "Sleep quality, hydration, post-session glycogen + protein restoration"
 
-    message = (
-        "📅 <b>Weekly Sprint Nutrition Overview</b>\n\n"
-        f"<b>Week:</b> {week_window['week_start']} to {week_window['week_end']}\n\n"
-        f"<b>🏃 Training overview:</b>\n{training_overview}\n\n"
-        f"<b>🎯 Weekly calorie target:</b>\n{weekly_calorie_target}\n\n"
-        f"<b>🛒 Shopping list summary:</b>\n{_summarize_shopping_list(shopping_list)}\n\n"
-        f"<b>🥗 Nutrition focus:</b>\n{nutrition_focus}\n\n"
-        f"<b>🧘 Recovery priorities:</b>\n{recovery_priorities}"
+    lines: List[str] = [
+        "🏊🚴🏃 <b>Puff Triathlon Coach</b>",
+        "",
+        "<b>Week Beginning</b>",
+        _format_week_beginning(week_window["week_start"]),
+        "",
+        "<b>Training Phase</b>",
+        phase,
+        "",
+        f"{weeks_until_race} weeks until Noosa Triathlon",
+        "",
+        "────────────────────",
+        "",
+    ]
+
+    for index, day_payload in enumerate(days):
+        if not isinstance(day_payload, dict):
+            continue
+
+        morning_session = day_payload.get("morning_session")
+        afternoon_session = day_payload.get("afternoon_session")
+        if not isinstance(morning_session, dict):
+            morning_session = None
+        if not isinstance(afternoon_session, dict):
+            afternoon_session = None
+
+        lines.append(f"<b>{_format_day_heading(day_payload)}</b>")
+        lines.append("")
+
+        morning_lines = _format_weekly_session_summary("🌅 Morning", morning_session or {})
+        afternoon_lines = _format_weekly_session_summary("🌇 Afternoon", afternoon_session or {})
+
+        if morning_lines:
+            lines.extend(morning_lines)
+            lines.append("")
+        if afternoon_lines:
+            lines.extend(afternoon_lines)
+            lines.append("")
+
+        if index < len(days) - 1:
+            lines.extend(["────────────────────", ""])
+
+    lines.extend(
+        [
+            "Have a great week!",
+            "",
+            "I'll send your detailed coaching sessions every morning at 3:00am.",
+        ]
     )
+
+    message = "\n".join(lines).strip()
 
     send_message(message)
 

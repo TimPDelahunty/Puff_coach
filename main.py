@@ -12,15 +12,14 @@ Production-ready with:
 import logging
 import re
 from datetime import datetime, timezone
-from typing import Dict, Any
+from typing import Dict, Any, List, Optional
 
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse
+from pydantic import BaseModel, Field
 
-from gemini import generate_weekly_meal_plan
 from firestore import (
-    save_weekly_plan,
-    get_weekly_plan,
+    DEFAULT_USER_ID,
     init_firestore,
     initialize_user_data_architecture,
 )
@@ -30,14 +29,12 @@ from automation_service import (
     run_send_week_summary_automation,
 )
 from firestore_serializer import serialize_firestore_response
-from automation_auth import validate_automation_request
-from telegram_bot import send_message
+from telegram_service import send_message
 from config import (
     TELEGRAM_BOT_TOKEN,
     TELEGRAM_CHAT_ID,
     GEMINI_API_KEY,
-    API_SECRET_KEY,
-    AUTOMATION_SECRET,
+    AUTOMATION_KEY,
     ENVIRONMENT,
     PORT,
 )
@@ -52,36 +49,16 @@ logger = logging.getLogger(__name__)
 
 # Initialize FastAPI application
 app = FastAPI(
-    title="AI Sprint Nutrition Planner",
-    description="Meal planning automation powered by Google Gemini",
+    title="Puff Triathlon Coach",
+    description="Triathlon training automation powered by Google Gemini",
     version="1.0.0",
 )
 
 
-def _require_api_key(request: Request) -> None:
-    """
-    Validate API key if authentication is enabled.
-    
-    If API_SECRET_KEY is empty, authentication is disabled (for local development).
-    Otherwise, validates X-API-Key header against API_SECRET_KEY.
-    
-    Args:
-        request: FastAPI request object
-        
-    Raises:
-        HTTPException: 401 if API key is invalid or missing
-    """
-    if not API_SECRET_KEY:
-        # Authentication disabled
-        return
-
-    api_key = request.headers.get("X-API-Key")
-    if not api_key or api_key != API_SECRET_KEY:
-        logger.warning(f"Unauthorized access attempt from {request.client}")
-        raise HTTPException(
-            status_code=401,
-            detail="Invalid or missing API key (X-API-Key header)",
-        )
+def _validate_automation_header(request: Request) -> bool:
+    if not AUTOMATION_KEY:
+        return False
+    return request.headers.get("X-Automation-Key") == AUTOMATION_KEY
 
 
 @app.on_event("startup")
@@ -93,7 +70,7 @@ async def startup_event() -> None:
     Allows graceful degradation if optional services (like Telegram) are not configured.
     """
     logger.info("=" * 70)
-    logger.info("🚀 AI Sprint Nutrition Planner Starting Up")
+    logger.info("🚀 Puff Triathlon Coach Starting Up")
     logger.info("=" * 70)
     logger.info(f"Environment: {ENVIRONMENT}")
     logger.info("Version: 1.0.0")
@@ -113,7 +90,7 @@ async def startup_event() -> None:
         firestore_ready = True
         logger.info("✓ Firestore configured and initialized")
 
-        initialized_user = initialize_user_data_architecture("tim")
+        initialized_user = initialize_user_data_architecture(DEFAULT_USER_ID)
         logger.info("✓ Persistent athlete memory initialized for user: %s", initialized_user)
     except Exception as e:
         logger.error(f"❌ Firestore initialization failed: {e}")
@@ -122,18 +99,12 @@ async def startup_event() -> None:
     # Check Telegram configuration (optional)
     if not TELEGRAM_BOT_TOKEN or not TELEGRAM_CHAT_ID:
         logger.warning("⚠ Telegram not configured - notifications disabled")
-        logger.warning("  Set TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID to enable")
+        logger.warning("  Set PUFF_TELEGRAM_BOT_TOKEN and PUFF_TELEGRAM_CHAT_ID to enable")
     else:
         logger.info("✓ Telegram configured - notifications enabled")
 
-    # Check API key configuration (optional)
-    if API_SECRET_KEY:
-        logger.info("✓ API key authentication enabled")
-    else:
-        logger.warning("⚠ API key authentication disabled (local development mode)")
-
     # Check automation authentication configuration (optional, does not fail startup)
-    if AUTOMATION_SECRET:
+    if AUTOMATION_KEY:
         logger.info("Automation authentication enabled")
     else:
         logger.warning("Automation authentication disabled")
@@ -172,7 +143,7 @@ async def health_check() -> Dict[str, str]:
         Dict: Status message.
     """
     logger.info("Health check requested")
-    return {"status": "AI Sprint Nutrition Planner Running"}
+    return {"status": "Puff Triathlon Coach Running"}
 
 
 @app.get("/health")
@@ -186,24 +157,17 @@ async def health_detailed() -> Dict[str, Any]:
     logger.info("Detailed health check requested")
     return {
         "status": "healthy",
-        "service": "AI Sprint Nutrition Planner",
+        "service": "Puff Triathlon Coach",
         "version": "1.0.0",
         "telegram_configured": bool(TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID),
-        "automation_configured": bool(AUTOMATION_SECRET),
+        "automation_configured": bool(AUTOMATION_KEY),
     }
 
 
 @app.post("/generate-week")
 async def generate_week(request: Request) -> Dict[str, Any]:
     """
-    Generate a weekly meal plan.
-
-    Protected endpoint - requires X-API-Key header if API_SECRET_KEY is set.
-
-    Process:
-    1. Call Gemini to generate meal plan
-    2. Save meal plan to Firestore
-    3. Send shopping list via Telegram
+    Generate Puff weekly training plan.
 
     Args:
         request: FastAPI request object (for API key validation)
@@ -215,57 +179,23 @@ async def generate_week(request: Request) -> Dict[str, Any]:
         HTTPException: 401 if API key invalid, 500 if generation fails.
     """
     try:
-        # Validate API key if enabled
-        _require_api_key(request)
-        
-        logger.info("Starting weekly meal plan generation...")
-
-        # Step 1: Generate meal plan from Gemini
-        logger.info("Step 1: Calling Gemini API...")
-        meal_plan = generate_weekly_meal_plan()
-
-        if not meal_plan:
-            raise ValueError("Gemini returned empty meal plan")
-
-        logger.info("✓ Meal plan generated successfully")
-
-        # Step 2: Save to Firestore
-        logger.info("Step 2: Saving meal plan to Firestore...")
-        plan_date = save_weekly_plan(meal_plan)
-
-        logger.info(f"✓ Meal plan saved for {plan_date}")
-
-        # Step 3: Format and send shopping list via Telegram
-        logger.info("Step 3: Sending shopping list via Telegram...")
-        shopping_list = meal_plan.get("shopping_list", {})
-
-        if shopping_list:
-            shopping_message = _format_shopping_list(shopping_list, plan_date)
-            if shopping_message.strip():
-                try:
-                    send_message(shopping_message)
-                    logger.info("✓ Shopping list sent via Telegram")
-                except ValueError as e:
-                    if "not set" in str(e):
-                        logger.warning(f"⚠ Telegram notification skipped: {e}")
-                    else:
-                        raise
-            else:
-                logger.warning("Shopping list validation produced no valid items; Telegram message not sent")
-        else:
-            logger.warning("No shopping list in meal plan")
+        logger.info("Starting weekly training plan generation...")
+        result = run_generate_week_automation(user_id=DEFAULT_USER_ID)
+        if result.get("status") != "success":
+            raise ValueError("Failed to generate weekly training plan")
 
         return {
             "status": "success",
-            "message": f"Weekly meal plan generated and saved for {plan_date}",
-            "plan_date": plan_date,
+            "message": "Weekly training plan generated successfully",
+            "week_id": result.get("week_id"),
+            "generated_at": result.get("generated_at"),
         }
 
     except ValueError as e:
         logger.error(f"Validation error: {e}")
         raise HTTPException(
             status_code=400,
-            detail=f"Failed to generate meal plan: {str(e)}"
+            detail=f"Failed to generate weekly plan: {str(e)}"
         )
 
     except Exception as e:
@@ -279,14 +209,7 @@ async def generate_week(request: Request) -> Dict[str, Any]:
 @app.post("/send-today")
 async def send_today(request: Request) -> Dict[str, Any]:
     """
-    Get today's meal plan and send via Telegram.
-
-    Protected endpoint - requires X-API-Key header if API_SECRET_KEY is set.
-
-    Process:
-    1. Retrieve today's meal plan from Firestore
-    2. Format today's meals
-    3. Send Telegram message
+    Send today's training session via Telegram.
 
     Args:
         request: FastAPI request object (for API key validation)
@@ -298,50 +221,20 @@ async def send_today(request: Request) -> Dict[str, Any]:
         HTTPException: 401 if API key invalid, 404 if no plan found, 500 if send fails.
     """
     try:
-        # Validate API key if enabled
-        _require_api_key(request)
-        
-        logger.info("Starting today's meal plan send...")
+        logger.info("Starting today's training session send...")
 
-        today = datetime.now().strftime("%Y-%m-%d")
+        # Use the automation data path so reads always come from Firestore
+        # weeklyPlans/{weekId} and weeklyPlans/{weekId}/days/{date}.
+        result = run_send_today_automation(user_id=DEFAULT_USER_ID)
 
-        # Step 1: Get today's plan from Firestore
-        logger.info(f"Step 1: Retrieving meal plan for {today}...")
-        meal_plan = get_weekly_plan(today)
-
-        if not meal_plan:
-            logger.warning(f"No meal plan found for {today}")
-            raise HTTPException(
-                status_code=404,
-                detail=f"No meal plan found for {today}"
-            )
-
-        logger.info("✓ Meal plan retrieved from Firestore")
-
-        # Step 2: Format today's meals
-        logger.info("Step 2: Formatting today's meals...")
-        today_message = _format_today_meals(meal_plan, today)
-
-        if not today_message:
-            raise ValueError("Failed to format today's meals")
-
-        logger.info("✓ Meals formatted")
-
-        # Step 3: Send via Telegram
-        logger.info("Step 3: Sending today's meals via Telegram...")
-        try:
-            send_message(today_message)
-            logger.info("✓ Today's meals sent via Telegram")
-        except ValueError as e:
-            if "not set" in str(e):
-                logger.warning(f"⚠ Telegram notification skipped: {e}")
-            else:
-                raise
+        if result.get("status") != "sent":
+            raise ValueError("Failed to send today's meals")
 
         return {
             "status": "success",
-            "message": f"Today's meal plan sent successfully",
-            "date": today,
+            "message": "Today's training session sent successfully",
+            "date": str(result.get("date") or datetime.now().strftime("%Y-%m-%d")),
+            "week_id": result.get("week_id"),
         }
 
     except HTTPException:
@@ -351,7 +244,7 @@ async def send_today(request: Request) -> Dict[str, Any]:
         logger.error(f"Validation error: {e}")
         raise HTTPException(
             status_code=400,
-            detail=f"Failed to send today's meals: {str(e)}"
+            detail=f"Failed to send today's session: {str(e)}"
         )
 
     except Exception as e:
@@ -365,7 +258,7 @@ async def send_today(request: Request) -> Dict[str, Any]:
 @app.post("/automation/generate-week")
 async def automation_generate_week(request: Request) -> Dict[str, Any]:
     """
-    Automation endpoint: generate next weekly meal plan with persistent memory.
+    Automation endpoint: generate next weekly training plan.
 
     Does not modify existing user-facing endpoint behavior.
     """
@@ -373,7 +266,7 @@ async def automation_generate_week(request: Request) -> Dict[str, Any]:
     success = False
     week_id = "n/a"
 
-    if not validate_automation_request(request):
+    if not _validate_automation_header(request):
         duration_ms = int((datetime.now(timezone.utc) - started_at).total_seconds() * 1000)
         logger.warning(
             "automation_type=generate-week timestamp=%s success=%s duration_ms=%s week_id=%s",
@@ -385,7 +278,7 @@ async def automation_generate_week(request: Request) -> Dict[str, Any]:
         return JSONResponse(status_code=401, content={"error": "Unauthorized"})
 
     try:
-        result = run_generate_week_automation(user_id="tim")
+        result = run_generate_week_automation(user_id=DEFAULT_USER_ID)
         success = True
         week_id = str(result.get("week_id") or "n/a")
         return serialize_firestore_response(result)
@@ -409,7 +302,7 @@ async def automation_generate_week(request: Request) -> Dict[str, Any]:
 @app.post("/automation/send-today")
 async def automation_send_today(request: Request) -> Dict[str, Any]:
     """
-    Automation endpoint: send today's meal plan to Telegram.
+    Automation endpoint: send today's training session to Telegram.
 
     Uses athlete timezone and weekly plan memory storage.
     """
@@ -417,7 +310,7 @@ async def automation_send_today(request: Request) -> Dict[str, Any]:
     success = False
     week_id = "n/a"
 
-    if not validate_automation_request(request):
+    if not _validate_automation_header(request):
         duration_ms = int((datetime.now(timezone.utc) - started_at).total_seconds() * 1000)
         logger.warning(
             "automation_type=send-today timestamp=%s success=%s duration_ms=%s week_id=%s",
@@ -429,7 +322,7 @@ async def automation_send_today(request: Request) -> Dict[str, Any]:
         return JSONResponse(status_code=401, content={"error": "Unauthorized"})
 
     try:
-        result = run_send_today_automation(user_id="tim")
+        result = run_send_today_automation(user_id=DEFAULT_USER_ID)
         success = True
         week_id = str(result.get("week_id") or "n/a")
         return serialize_firestore_response(result)
@@ -459,7 +352,7 @@ async def automation_send_week_summary(request: Request) -> Dict[str, Any]:
     success = False
     week_id = "n/a"
 
-    if not validate_automation_request(request):
+    if not _validate_automation_header(request):
         duration_ms = int((datetime.now(timezone.utc) - started_at).total_seconds() * 1000)
         logger.warning(
             "automation_type=send-week-summary timestamp=%s success=%s duration_ms=%s week_id=%s",
@@ -471,7 +364,7 @@ async def automation_send_week_summary(request: Request) -> Dict[str, Any]:
         return JSONResponse(status_code=401, content={"error": "Unauthorized"})
 
     try:
-        result = run_send_week_summary_automation(user_id="tim")
+        result = run_send_week_summary_automation(user_id=DEFAULT_USER_ID)
         success = True
         week_id = str(result.get("week_id") or "n/a")
         return serialize_firestore_response(result)
@@ -880,6 +773,7 @@ def _format_today_meals(meal_plan: Dict[str, Any], today: str) -> str:
 
     ingredient_name_keys = ["item", "name", "food", "ingredient", "description"]
     ingredient_qty_keys = ["quantity_g_ml", "quantity", "amount", "grams", "serving"]
+    ingredient_unit_keys = ["unit", "units", "measurement"]
 
     detected_ingredient_keys: set[str] = set()
     detected_meal_keys: set[str] = set()
@@ -923,8 +817,14 @@ def _format_today_meals(meal_plan: Dict[str, Any], today: str) -> str:
                 detected_ingredient_keys.update(ingredient.keys())
                 ing_name = _pick(ingredient, ingredient_name_keys, "Unknown")
                 ing_qty = _pick(ingredient, ingredient_qty_keys, "")
+                ing_unit = _pick(ingredient, ingredient_unit_keys, "")
+                
+                # Format quantity with unit
                 if ing_qty:
-                    message += f"• {ing_qty} {ing_name}\n"
+                    if ing_unit:
+                        message += f"• {ing_qty}{ing_unit} {ing_name}\n"
+                    else:
+                        message += f"• {ing_qty} {ing_name}\n"
                 else:
                     message += f"• {ing_name}\n"
             else:

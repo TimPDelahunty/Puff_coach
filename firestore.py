@@ -1,7 +1,4 @@
-"""
-Google Firestore database integration.
-Manages data persistence for meal plans, user preferences, and nutrition logs.
-"""
+"""Google Firestore database integration for Puff Coach."""
 
 import logging
 import os
@@ -31,7 +28,7 @@ logger = logging.getLogger(__name__)
 # Firestore database client (lazy initialization)
 _db: Optional[admin_firestore.Client] = None
 
-DEFAULT_USER_ID = "tim"
+DEFAULT_USER_ID = "puff"
 USERS_COLLECTION = "users"
 
 
@@ -134,12 +131,8 @@ def initialize_user_data_architecture(user_id: str = DEFAULT_USER_ID) -> str:
 
     Creates/merges:
     - users/{userId}
-    - users/{userId}/profile/current
-    - users/{userId}/nutritionTargets/current
-    - users/{userId}/preferences/current
-    - users/{userId}/trainingPlans/current
+    - users/{userId}.profile
     - users/{userId}/weeklyPlans/{weekId}
-    - users/{userId}/mealHistory/_bootstrap
     - users/{userId}/generationHistory/_bootstrap
 
     Args:
@@ -165,19 +158,19 @@ def initialize_user_data_architecture(user_id: str = DEFAULT_USER_ID) -> str:
 
         user_payload = UserRoot(user_id=normalized_user_id).to_firestore()
         profile_payload = AthleteProfile(user_id=normalized_user_id).to_firestore()
-        targets_payload = NutritionTargets(profile_id="current").to_firestore()
-        preferences_payload = Preferences(profile_id="current").to_firestore()
-        training_payload = TrainingPlan(plan_id="current").to_firestore()
+        athlete_payload = profile_payload.get("athlete", {}) if isinstance(profile_payload.get("athlete"), dict) else {}
+        athlete_payload["name"] = athlete_payload.get("name") or "Puff"
+        athlete_payload["sport"] = "triathlon"
+        athlete_payload["race_name"] = athlete_payload.get("race_name") or "Noosa Triathlon"
+        athlete_payload["race_date"] = athlete_payload.get("race_date") or "2026-10-28"
+        profile_payload["athlete"] = athlete_payload
+        profile_payload["timezone"] = "Australia/Brisbane"
+        user_payload["timezone"] = "Australia/Brisbane"
         weekly_payload = WeeklyPlan(
             week_id=week_id,
             week_start_date=week_start.strftime("%Y-%m-%d"),
             week_end_date=week_end.strftime("%Y-%m-%d"),
             status="draft",
-        ).to_firestore()
-        meal_history_payload = MealHistoryEntry(
-            entry_id="_bootstrap",
-            date=today.strftime("%Y-%m-%d"),
-            source="migration",
         ).to_firestore()
         generation_history_payload = GenerationHistoryEntry(
             generation_id="_bootstrap",
@@ -194,43 +187,8 @@ def initialize_user_data_architecture(user_id: str = DEFAULT_USER_ID) -> str:
             user_ref,
             {
                 **user_payload,
+                "profile": profile_payload,
                 "created_at": now,
-                "updated_at": now,
-            },
-            merge=True,
-        )
-
-        batch.set(
-            user_ref.collection("profile").document("current"),
-            {
-                **profile_payload,
-                "updated_at": now,
-            },
-            merge=True,
-        )
-
-        batch.set(
-            user_ref.collection("nutritionTargets").document("current"),
-            {
-                **targets_payload,
-                "updated_at": now,
-            },
-            merge=True,
-        )
-
-        batch.set(
-            user_ref.collection("preferences").document("current"),
-            {
-                **preferences_payload,
-                "updated_at": now,
-            },
-            merge=True,
-        )
-
-        batch.set(
-            user_ref.collection("trainingPlans").document("current"),
-            {
-                **training_payload,
                 "updated_at": now,
             },
             merge=True,
@@ -243,15 +201,6 @@ def initialize_user_data_architecture(user_id: str = DEFAULT_USER_ID) -> str:
                 "generated_at": now,
                 "updated_at": now,
                 "source": "bootstrap",
-            },
-            merge=True,
-        )
-
-        batch.set(
-            user_ref.collection("mealHistory").document("_bootstrap"),
-            {
-                **meal_history_payload,
-                "recorded_at": now,
             },
             merge=True,
         )

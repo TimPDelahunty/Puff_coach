@@ -1,9 +1,4 @@
-"""
-Configuration management for AI Sprint Nutrition Planner.
-
-Loads environment variables and centralizes application settings.
-Supports both local development (.env files) and cloud deployment (environment variables).
-"""
+"""Configuration management for Puff Coach automation."""
 
 import logging
 import os
@@ -22,12 +17,19 @@ class Settings(BaseSettings):
     """Application configuration loaded from environment variables."""
 
     gemini_api_key: str = Field(default="", alias="GEMINI_API_KEY")
-    telegram_bot_token: str = Field(default="", alias="TELEGRAM_BOT_TOKEN")
-    telegram_chat_id: str = Field(default="", alias="TELEGRAM_CHAT_ID")
+
+    # Primary Puff variables
+    puff_telegram_bot_token: str = Field(default="", alias="PUFF_TELEGRAM_BOT_TOKEN")
+    puff_telegram_chat_id: str = Field(default="", alias="PUFF_TELEGRAM_CHAT_ID")
+    puff_automation_key: str = Field(default="", alias="PUFF_AUTOMATION_KEY")
+
+    # Temporary migration fallbacks
+    old_telegram_bot_token: str = Field(default="", alias="OLD_TELEGRAM_BOT_TOKEN")
+    old_telegram_chat_id: str = Field(default="", alias="OLD_TELEGRAM_CHAT_ID")
+    automation_key: str = Field(default="", alias="AUTOMATION_KEY")
+
     google_project_id: str = Field(default="", alias="GOOGLE_PROJECT_ID")
     google_application_credentials: str = Field(default="", alias="GOOGLE_APPLICATION_CREDENTIALS")
-    api_secret_key: str = Field(default="", alias="API_SECRET_KEY")
-    automation_secret: str = Field(default="", alias="AUTOMATION_SECRET")
     port: int = Field(default_factory=lambda: int(os.getenv("PORT", "8080")), alias="PORT")
     environment: str = Field(default="development", alias="ENVIRONMENT")
 
@@ -50,12 +52,11 @@ settings = Settings()
 
 # Convenience exports for backward compatibility
 GEMINI_API_KEY = settings.gemini_api_key
-TELEGRAM_BOT_TOKEN = settings.telegram_bot_token
-TELEGRAM_CHAT_ID = settings.telegram_chat_id
+TELEGRAM_BOT_TOKEN = settings.puff_telegram_bot_token or settings.old_telegram_bot_token
+TELEGRAM_CHAT_ID = settings.puff_telegram_chat_id or settings.old_telegram_chat_id
 GOOGLE_PROJECT_ID = settings.google_project_id
 GOOGLE_APPLICATION_CREDENTIALS = settings.google_application_credentials
-API_SECRET_KEY = settings.api_secret_key
-AUTOMATION_SECRET = settings.automation_secret
+AUTOMATION_KEY = settings.puff_automation_key or settings.automation_key
 PORT = settings.port
 ENVIRONMENT = settings.environment
 

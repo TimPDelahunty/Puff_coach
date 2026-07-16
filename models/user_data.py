@@ -31,7 +31,7 @@ class FirestoreModel(BaseModel):
 
 class UserRoot(FirestoreModel):
     user_id: str
-    display_name: str = "Tim"
+    display_name: str = "Puff"
     timezone: str = "Australia/Melbourne"
     active_nutrition_target_id: str = "current"
     active_preference_profile_id: str = "current"
@@ -43,13 +43,25 @@ class UserRoot(FirestoreModel):
 
 class AthleteProfile(FirestoreModel):
     user_id: str
-    sport: List[str] = Field(default_factory=lambda: ["100m", "200m sprint"])
-    current_weight_kg: float = 80.0
-    target_weight_min_kg: float = 75.0
-    target_weight_max_kg: float = 76.0
-    primary_goal: str = "Reduce body fat while maintaining or increasing lean muscle mass"
-    secondary_goal: str = "Improve power-to-weight ratio without reducing sprint performance"
-    current_challenge: str = "Reduce stubborn lower abdominal body fat while remaining strong and explosive"
+    timezone: str = "Australia/Melbourne"
+    athlete: Dict[str, Any] = Field(
+        default_factory=lambda: {
+            "name": "Puff",
+            "sport": "triathlon",
+            "race_name": "",
+            "race_date": "",
+            "race_distance": "sprint",
+            "current_level": "beginner",
+            "goals": ["finish"],
+            "weekly_training_days": 6,
+            "available_training_time": "",
+            "swim_background": "",
+            "bike_background": "",
+            "run_background": "",
+            "injuries": "",
+            "strength_training": True,
+        }
+    )
     updated_at: Optional[datetime] = None
 
 
@@ -105,16 +117,16 @@ class TrainingPlan(FirestoreModel):
     plan_id: str = "current"
     weekly_structure: Dict[str, str] = Field(
         default_factory=lambda: {
-            "monday": "Prehab",
-            "tuesday": "Towing/Plyometrics + Maximum Velocity",
-            "wednesday": "Long Endurance",
-            "thursday": "Gym",
-            "friday": "Gym + Acceleration",
-            "saturday": "Short Endurance + Gym or Testing",
-            "sunday": "Rest",
+            "monday": "Swim technique + easy run",
+            "tuesday": "Bike intervals",
+            "wednesday": "Run tempo",
+            "thursday": "Swim endurance + strength",
+            "friday": "Bike endurance",
+            "saturday": "Long bike + brick run",
+            "sunday": "Recovery / rest",
         }
     )
-    periodization_phase: str = "body_recomposition"
+    periodization_phase: str = "base_build"
     updated_at: Optional[datetime] = None
 
 

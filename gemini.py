@@ -23,7 +23,7 @@ logger = logging.getLogger(__name__)
 
 def _load_system_prompt() -> str:
     """
-    Load the dietician system prompt from prompts/dietician.txt.
+    Load the Puff triathlon coach system prompt from prompts/puff_coach.txt.
 
     Returns:
         str: The system prompt content.
@@ -32,12 +32,12 @@ def _load_system_prompt() -> str:
         FileNotFoundError: If the prompt file is not found.
         ValueError: If the prompt file is empty.
     """
-    prompt_path = Path(__file__).parent / "prompts" / "dietician.txt"
+    prompt_path = Path(__file__).parent / "prompts" / "puff_coach.txt"
 
     if not prompt_path.exists():
         raise FileNotFoundError(
             f"System prompt file not found at {prompt_path}. "
-            "Please create prompts/dietician.txt with the dietician instructions."
+            "Please create prompts/puff_coach.txt with the Puff coach instructions."
         )
 
     prompt_content = prompt_path.read_text().strip()
@@ -45,7 +45,7 @@ def _load_system_prompt() -> str:
     if not prompt_content:
         raise ValueError(
             f"System prompt file at {prompt_path} is empty. "
-            "Please add dietician instructions to prompts/dietician.txt."
+            "Please add Puff coach instructions to prompts/puff_coach.txt."
         )
 
     return prompt_content
